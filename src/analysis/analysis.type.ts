@@ -34,6 +34,18 @@ export interface AnalysisRequest {
   indicators?: IndicatorRequest[];
   strategies?: AnalysisStrategyRequest[];
   expressions?: ExpressionRequest[];
+  /**
+   * Relire les bougies chez Hyperliquid au lieu de les servir depuis un cache du serveur.
+   *
+   * Le serveur **revalide** : il relit, puis range la lecture sous la même clé, pour que les appels
+   * ordinaires suivants servent ces bougies-là et non celles d'avant. Absent ou `false` : le cache
+   * sert (un quart d'intervalle, 15 s au moins, côté bot).
+   *
+   * Un champ et non un en-tête `Cache-Control` : un serveur qui ne connaît pas ce champ refuse la
+   * requête (validation stricte du bot, `forbidNonWhitelisted`) au lieu de servir son cache en silence.
+   * Ce que la demande a donné se lit dans `AnalysisResponse.candlesAgeMs`.
+   */
+  fresh?: boolean;
 }
 
 /**
@@ -43,6 +55,21 @@ export interface AnalysisResponse {
   symbol: string;
   interval: ChartInterval;
   candles: AnalysisCandle[];
+  /**
+   * L'âge des bougies au moment où la réponse est assemblée, en millisecondes : l'horloge du
+   * serveur au moment de répondre, moins celle du moment où il a reçu ces bougies d'Hyperliquid.
+   *
+   * Un **âge** et non une date : le client en déduit l'heure de lecture sur sa propre horloge
+   * (`reçu à − candlesAgeMs`) sans jamais comparer deux horloges, qui peuvent différer de plusieurs
+   * secondes. Le transit de la réponse n'y est pas compté : l'âge réel est un peu plus grand.
+   *
+   * C'est lui qui rend `fresh` vérifiable — une demande suivie d'effet rend un âge de l'ordre du
+   * temps de calcul — et qui dit de combien sont anciennes des bougies servies depuis le cache.
+   *
+   * ⚠️ Un client doit s'attendre à ne pas le trouver face à un serveur antérieur à ce champ, et le
+   * dire plutôt que de supposer des bougies fraîches.
+   */
+  candlesAgeMs: number;
   indicators: Record<string, IndicatorSeriesType>;
   strategies: {
     id: string;
