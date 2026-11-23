@@ -943,83 +943,289 @@ describe('collectExecutableStrategyRulesIssues', () => {
 });
 
 describe('collectPairIssues', () => {
-  const pairWith = (strategy: unknown): IExchangePair =>
+  const pairWith = (strategy: unknown, extra: Record<string, unknown> = {}): IExchangePair =>
     ({
       name: 'BTC',
       ratio: 1,
       interval: '60',
       strategy,
+      ...extra,
     }) as IExchangePair;
+
+  const SOUND_SL = {
+    tpsl: 'sl',
+    anchor: { source: 'ENTRY' },
+    distance: { unit: 'ATR', value: 1.5 },
+    sizePercent: 100,
+  };
+
+  const SOUND_LATENT = {
+    orderType: 'limit',
+    anchor: { source: 'MARKET' },
+    distance: { unit: 'ATR', value: 1 },
+    sizePercent: 100,
+  };
+
+  const ENTRY_RULE = {
+    type: 'comparison',
+    operator: 'GT',
+    left: { type: 'price', field: 'close' },
+    right: { type: 'number', value: 0 },
+  };
+
+  /** Une stratégie à règles, sur la nouvelle forme, avec ce qu'on lui ajoute. */
+  const rulesStrategy = (sides: Record<string, unknown>): Record<string, unknown> => ({
+    name: 'Advanced',
+    shortname: 'advanced-rules',
+    exitBehavior: 'STRATEGY_SIGNAL',
+    ...sides,
+  });
+
+  /** Une seule protection, côté long : le cas le plus courant des tests. */
+  const protectiveWith = (entry: Record<string, unknown>) =>
+    pairWith(rulesStrategy({ long: { protective: [entry] } }));
+
+  const codesOf = (pair: IExchangePair) => collectPairIssues(pair).map((issue) => issue.code);
 
   it('reports an ambiguous protective order anchor', () => {
     const issues = collectPairIssues(
-      pairWith({
-        name: 'Advanced',
-        shortname: 'advanced-rules',
-        protective: {
-          enabled: true,
-          entries: [
-            {
-              tpsl: 'sl',
-              anchor: {
-                source: 'EXPRESSION',
-                expression: { type: 'indicator', name: 'keltner' },
-              },
-              distance: { unit: 'ATR', value: 1 },
-              sizePercent: 100,
-            },
-          ],
-        },
+      protectiveWith({
+        ...SOUND_SL,
+        anchor: { source: 'EXPRESSION', expression: { type: 'indicator', name: 'keltner' } },
       }),
     );
 
     expect(issues).toHaveLength(1);
     expect(issues[0]!.code).toBe('MISSING_SUBFIELD');
-    expect(issues[0]!.path).toBe('BTC.strategy.protective.entries[0].anchor.expression');
+    expect(issues[0]!.path).toBe('BTC.strategy.long.protective[0].anchor.expression');
+  });
+
+  describe("l'ancienne forme, d'avant 0.36.0", () => {
+    // Un bloc à plat ne se lit pas « au cas où » : deux modèles vivraient côte
+    // à côte, et une stratégie qui porterait les deux n'aurait pas de sens sûr.
+    it.each(['rules', 'latent', 'protective'])('refuses a flat "%s" block', (field) => {
+      const issues = collectPairIssues(pairWith(rulesStrategy({ [field]: {} })));
+
+      expect(issues).toHaveLength(1);
+      expect(issues[0]!.code).toBe('LEGACY_STRATEGY_SHAPE');
+      expect(issues[0]!.message).toContain(`strategy.${field}`);
+      expect(issues[0]!.message).toContain('migrateLegacyPair');
+    });
+
+    it('refuses an exitBehavior left on the pair', () => {
+      const issues = collectPairIssues(
+        pairWith(rulesStrategy({ long: { signals: { enabled: true, entry: ENTRY_RULE } } }), {
+          exitBehavior: 'NEVER',
+        }),
+      );
+
+      expect(issues.map((issue) => issue.code)).toEqual(['LEGACY_STRATEGY_SHAPE']);
+      expect(issues[0]!.message).toContain('pair.exitBehavior');
+    });
+
+    it('reports the legacy shape alone, without validating what it refuses', () => {
+      // Un arbre invalide dans un bloc qu'on refuse en bloc ne ferait que du
+      // bruit : la seule action utile est la migration.
+      const issues = collectPairIssues(
+        pairWith({
+          name: 'Advanced',
+          shortname: 'advanced-rules',
+          rules: { long: { entry: { type: 'nonsense' } } },
+        }),
+      );
+
+      expect(issues.map((issue) => issue.code)).toEqual(['LEGACY_STRATEGY_SHAPE']);
+    });
+
+    it('refuses a legacy exitBehavior even on a pair without strategy', () => {
+      expect(codesOf(pairWith(undefined, { exitBehavior: 'NEVER' }))).toEqual([
+        'LEGACY_STRATEGY_SHAPE',
+      ]);
+    });
+  });
+
+  describe('le comportement de sortie, désormais sur la stratégie', () => {
+    it.each(['STRATEGY_SIGNAL', 'EXIT_ON_PROFIT_ONLY', 'NEVER'])('accepts %s', (exitBehavior) => {
+      expect(
+        codesOf(pairWith({ ...rulesStrategy({ long: { protective: [SOUND_SL] } }), exitBehavior })),
+      ).toEqual([]);
+    });
+
+    it('refuses a missing exitBehavior rather than assuming the default', () => {
+      // Le défaut fait sortir sur signal : le supposer, c'est décider à la place
+      // de la configuration quand une position se ferme.
+      const strategy = rulesStrategy({ long: { protective: [SOUND_SL] } });
+      delete strategy.exitBehavior;
+
+      const issues = collectPairIssues(pairWith(strategy));
+      expect(issues.map((issue) => issue.code)).toEqual(['UNKNOWN_EXIT_BEHAVIOR']);
+      expect(issues[0]!.path).toBe('BTC.strategy.exitBehavior');
+    });
+
+    it('refuses an unknown exitBehavior', () => {
+      expect(
+        codesOf(
+          pairWith({
+            ...rulesStrategy({ long: { protective: [SOUND_SL] } }),
+            exitBehavior: 'SOON',
+          }),
+        ),
+      ).toEqual(['UNKNOWN_EXIT_BEHAVIOR']);
+    });
+  });
+
+  describe('les règles de signal, par côté', () => {
+    it('inspects the rule trees of each side', () => {
+      const issues = collectPairIssues(
+        pairWith(
+          rulesStrategy({
+            short: {
+              signals: {
+                enabled: true,
+                entry: {
+                  type: 'comparison',
+                  operator: 'GT',
+                  left: { type: 'indicator', name: 'supertrend' },
+                  right: { type: 'number', value: 0 },
+                },
+              },
+            },
+          }),
+        ),
+      );
+
+      expect(issues).toHaveLength(1);
+      expect(issues[0]!.path).toBe('BTC.strategy.short.signals.entry.left');
+    });
+
+    it('still validates the trees of disabled signals', () => {
+      // Désactivées aujourd'hui, réactivées demain : un arbre cassé doit se voir
+      // avant le jour où il décide.
+      const issues = collectPairIssues(
+        pairWith(
+          rulesStrategy({
+            long: {
+              signals: { enabled: false, entry: { type: 'nonsense' } },
+              protective: [SOUND_SL],
+            },
+          }),
+        ),
+      );
+
+      expect(issues.map((issue) => issue.code)).toEqual(['UNKNOWN_NODE_TYPE']);
+    });
+
+    it('tolerates a side with only an entry configured', () => {
+      expect(
+        codesOf(
+          pairWith(rulesStrategy({ long: { signals: { enabled: true, entry: ENTRY_RULE } } })),
+        ),
+      ).toEqual([]);
+    });
+
+    it.each([undefined, 'true', 1])('refuses signals whose "enabled" is %p', (enabled) => {
+      // Désactivé ne veut pas dire « plus de signal » : un drapeau qu'on ne sait
+      // pas lire ne se devine pas.
+      expect(
+        codesOf(pairWith(rulesStrategy({ long: { signals: { enabled, entry: ENTRY_RULE } } }))),
+      ).toEqual(['INVALID_SIDE_SIGNALS', 'NOTHING_CAN_ACT']);
+    });
+
+    it('refuses signals on a strategy that decides in code', () => {
+      // `oracle-flow-reversion` ignorerait ces règles : les accepter laisserait
+      // croire qu'elles décident.
+      const issues = collectPairIssues(
+        pairWith({
+          name: 'Oracle',
+          shortname: 'oracle-flow-reversion',
+          exitBehavior: 'STRATEGY_SIGNAL',
+          long: { signals: { enabled: true, entry: ENTRY_RULE } },
+        }),
+      );
+
+      expect(issues.map((issue) => issue.code)).toEqual(['SIGNALS_ON_CODED_STRATEGY']);
+      expect(issues[0]!.path).toBe('BTC.strategy.long.signals');
+    });
+  });
+
+  describe('ce qui peut agir', () => {
+    it('refuses a rules strategy that can neither open nor protect a position', () => {
+      const issues = collectPairIssues(
+        pairWith(
+          rulesStrategy({
+            long: {
+              signals: { enabled: false, entry: ENTRY_RULE },
+              latent: [{ ...SOUND_LATENT, enabled: false }],
+              protective: [{ ...SOUND_SL, enabled: false }],
+            },
+          }),
+        ),
+      );
+
+      expect(issues.map((issue) => issue.code)).toEqual(['NOTHING_CAN_ACT']);
+      expect(issues[0]!.path).toBe('BTC.strategy');
+    });
+
+    it('refuses a rules strategy with no side at all', () => {
+      expect(codesOf(pairWith(rulesStrategy({})))).toEqual(['NOTHING_CAN_ACT']);
+    });
+
+    it('accepts a strategy of protections only: the guard', () => {
+      // Règles désactivées des deux côtés, aucun latent : elle protège une
+      // position ouverte ailleurs, et c'est une stratégie valide.
+      expect(
+        codesOf(
+          pairWith(
+            rulesStrategy({
+              long: { signals: { enabled: false, entry: ENTRY_RULE }, protective: [SOUND_SL] },
+            }),
+          ),
+        ),
+      ).toEqual([]);
+    });
+
+    it('accepts a strategy of latent entries only', () => {
+      expect(codesOf(pairWith(rulesStrategy({ long: { latent: [SOUND_LATENT] } })))).toEqual([]);
+    });
+
+    it('accepts a strategy that decides in code without any side', () => {
+      // Son code décide des entrées : elle peut agir sans rien porter ici.
+      expect(
+        codesOf(
+          pairWith({
+            name: 'Oracle',
+            shortname: 'oracle-flow-reversion',
+            exitBehavior: 'STRATEGY_SIGNAL',
+          }),
+        ),
+      ).toEqual([]);
+    });
   });
 
   describe("le mode de suivi d'une protection", () => {
-    const protectiveWith = (extra: Record<string, unknown>) =>
-      pairWith({
-        name: 'Advanced',
-        shortname: 'advanced-rules',
-        protective: {
-          enabled: true,
-          entries: [
-            {
-              tpsl: 'sl',
-              anchor: { source: 'ENTRY' },
-              distance: { unit: 'ATR', value: 1 },
-              sizePercent: 100,
-              ...extra,
-            },
-          ],
-        },
-      });
-
     it.each(FOLLOW_MODES)('accepts %s', (mode) => {
-      expect(collectPairIssues(protectiveWith({ followMode: mode }))).toEqual([]);
+      expect(collectPairIssues(protectiveWith({ ...SOUND_SL, followMode: mode }))).toEqual([]);
     });
 
     it('accepts an entry that names no mode at all', () => {
       // L'absence vaut FIXED, et c'est ce que l'app produit aujourd'hui : la
       // refuser couperait le trading de toutes les paires existantes.
-      expect(collectPairIssues(protectiveWith({}))).toEqual([]);
+      expect(collectPairIssues(protectiveWith(SOUND_SL))).toEqual([]);
     });
 
     it('refuses an unknown mode rather than falling back on the default', () => {
       // Retomber sur FIXED poserait un stop immobile la ou la configuration en
       // demandait un qui suit, et personne ne l'apprendrait.
-      const issues = collectPairIssues(protectiveWith({ followMode: 'TRAILING' }));
+      const issues = collectPairIssues(protectiveWith({ ...SOUND_SL, followMode: 'TRAILING' }));
 
       expect(issues).toHaveLength(1);
       expect(issues[0]!.code).toBe('UNKNOWN_FOLLOW_MODE');
-      expect(issues[0]!.path).toBe('BTC.strategy.protective.entries[0].followMode');
+      expect(issues[0]!.path).toBe('BTC.strategy.long.protective[0].followMode');
       expect(issues[0]!.allowed).toEqual(FOLLOW_MODES);
     });
 
     it('refuses a residual trailingMode, and says how to translate it', () => {
-      const issues = collectPairIssues(protectiveWith({ trailingMode: true }));
+      const issues = collectPairIssues(protectiveWith({ ...SOUND_SL, trailingMode: true }));
 
       expect(issues).toHaveLength(1);
       expect(issues[0]!.code).toBe('RETIRED_TRAILING_MODE');
@@ -1031,7 +1237,7 @@ describe('collectPairIssues', () => {
       // Le champ lui-meme est le probleme : sa presence dit que la
       // configuration vient d'avant le remplacement, et son intention doit etre
       // traduite a la main plutot que devinee.
-      const issues = collectPairIssues(protectiveWith({ trailingMode: false }));
+      const issues = collectPairIssues(protectiveWith({ ...SOUND_SL, trailingMode: false }));
 
       expect(issues.map((i) => i.code)).toEqual(['RETIRED_TRAILING_MODE']);
     });
@@ -1040,110 +1246,44 @@ describe('collectPairIssues', () => {
       // `followMode` n'appartient qu'aux protections : un ordre latent n'est pas
       // encore une position, il n'a rien a resserrer.
       const issues = collectPairIssues(
-        pairWith({
-          name: 'Advanced',
-          shortname: 'advanced-rules',
-          latent: {
-            enabled: true,
-            entries: [
-              {
-                side: 'LONG',
-                orderType: 'limit',
-                anchor: { source: 'MARKET' },
-                distance: { unit: 'ATR', value: 1 },
-                sizePercent: 100,
-                trailingMode: true,
-              },
-            ],
-          },
-        }),
+        pairWith(rulesStrategy({ long: { latent: [{ ...SOUND_LATENT, trailingMode: true }] } })),
       );
 
       expect(issues).toEqual([]);
     });
   });
 
-  it('ignores non-indicator anchors', () => {
-    const issues = collectPairIssues(
-      pairWith({
-        name: 'Advanced',
-        shortname: 'advanced-rules',
-        latent: {
-          enabled: true,
-          entries: [
-            {
-              side: 'LONG',
-              orderType: 'limit',
-              anchor: { source: 'MARKET' },
-              distance: { unit: 'ATR', value: 1 },
-              sizePercent: 100,
-            },
-          ],
-        },
-      }),
+  describe('les entrées latentes', () => {
+    it('accepts a limit entry anchored on the market', () => {
+      expect(codesOf(pairWith(rulesStrategy({ short: { latent: [SOUND_LATENT] } })))).toEqual([]);
+    });
+
+    it('refuses a residual side, and names the side that carries the entry', () => {
+      // Un `side` contraire au côté qui porte l'entrée serait ignoré en silence.
+      const issues = collectPairIssues(
+        pairWith(rulesStrategy({ short: { latent: [{ ...SOUND_LATENT, side: 'LONG' }] } })),
+      );
+
+      expect(issues.map((issue) => issue.code)).toEqual(['RETIRED_LATENT_SIDE']);
+      expect(issues[0]!.path).toBe('BTC.strategy.short.latent[0].side');
+      expect(issues[0]!.message).toContain('"short"');
+    });
+
+    it.each(['trigger_market', 'trigger_limit'])(
+      'refuses a %s entry, which could never open a position',
+      (orderType) => {
+        const issues = collectPairIssues(
+          pairWith(rulesStrategy({ long: { latent: [{ ...SOUND_LATENT, orderType }] } })),
+        );
+
+        expect(issues.map((issue) => issue.code)).toEqual(['UNSUPPORTED_LATENT_ORDER_TYPE']);
+        expect(issues[0]!.allowed).toEqual(['limit']);
+      },
     );
-
-    expect(issues).toEqual([]);
-  });
-
-  it('inspects the rule trees', () => {
-    const issues = collectPairIssues(
-      pairWith({
-        name: 'Advanced',
-        shortname: 'advanced-rules',
-        rules: {
-          long: {
-            entry: {
-              type: 'comparison',
-              operator: 'GT',
-              left: { type: 'indicator', name: 'supertrend' },
-              right: { type: 'number', value: 0 },
-            },
-          },
-        },
-      }),
-    );
-
-    expect(issues).toHaveLength(1);
-    expect(issues[0]!.path).toBe('BTC.strategy.rules.long.entry.left');
   });
 
   it('returns nothing for a pair without strategy', () => {
     expect(collectPairIssues(pairWith(undefined))).toEqual([]);
-  });
-
-  // Une strategie codee en dur (tol-langit & co) n'a legitimement aucune
-  // regle : son absence ne doit pas ecarter la paire du trading.
-  it('tolerates a strategy carrying no rules at all', () => {
-    const issues = collectPairIssues(
-      pairWith({
-        name: 'Tol Langit',
-        shortname: 'tol-langit-atr-v7-pro',
-      }),
-    );
-
-    expect(issues).toEqual([]);
-  });
-
-  it('tolerates a side with only an entry configured', () => {
-    const issues = collectPairIssues(
-      pairWith({
-        name: 'Advanced',
-        shortname: 'advanced-rules',
-        rules: {
-          long: {
-            entry: {
-              type: 'comparison',
-              operator: 'GT',
-              left: { type: 'price', field: 'close' },
-              right: { type: 'number', value: 0 },
-            },
-          },
-        },
-      }),
-    );
-
-    expect(issues).toEqual([]);
   });
 
   // `settings` est volontairement hors du perimetre fail-closed tant qu'aucun
@@ -1151,8 +1291,9 @@ describe('collectPairIssues', () => {
   it('ignores settings entirely', () => {
     const issues = collectPairIssues(
       pairWith({
-        name: 'Tol Langit',
-        shortname: 'tol-langit-atr-v7-pro',
+        name: 'Oracle',
+        shortname: 'oracle-flow-reversion',
+        exitBehavior: 'STRATEGY_SIGNAL',
         settings: { atrPeriod: 14, useAdaptiveMultiplier: true },
       }),
     );
@@ -1161,22 +1302,7 @@ describe('collectPairIssues', () => {
   });
 
   describe('où se pose un ordre, et à quelle distance', () => {
-    const protectiveWith = (entry: Record<string, unknown>) =>
-      pairWith({
-        name: 'Advanced',
-        shortname: 'advanced-rules',
-        protective: { enabled: true, entries: [entry] },
-      });
-
-    const SOUND = {
-      tpsl: 'sl',
-      anchor: { source: 'ENTRY' },
-      distance: { unit: 'ATR', value: 1.5 },
-      sizePercent: 100,
-    };
-
-    const codesOf = (pair: ReturnType<typeof protectiveWith>) =>
-      collectPairIssues(pair).map((issue) => issue.code);
+    const SOUND = SOUND_SL;
 
     // Le cas qui a motivé tout le contrat : la bande basse de Bollinger, moins
     // un multiple d'un ATR dont la période n'est pas celle du bot. Une seule
@@ -1253,7 +1379,7 @@ describe('collectPairIssues', () => {
 
       expect(issues).toHaveLength(1);
       expect(issues[0]!.code).toBe('MISSING_SUBFIELD');
-      expect(issues[0]!.path).toBe('BTC.strategy.protective.entries[0].anchor.expression.left');
+      expect(issues[0]!.path).toBe('BTC.strategy.long.protective[0].anchor.expression.left');
     });
 
     it('refuses a retired INDICATOR anchor, and says how to translate it', () => {
@@ -1270,8 +1396,8 @@ describe('collectPairIssues', () => {
     });
 
     it('refuses an anchor that is missing rather than assuming the entry', () => {
-      const withoutAnchor = { ...SOUND };
-      delete (withoutAnchor as Partial<typeof SOUND>).anchor;
+      const withoutAnchor: Record<string, unknown> = { ...SOUND };
+      delete withoutAnchor.anchor;
 
       expect(codesOf(protectiveWith(withoutAnchor))).toEqual(['MISSING_ANCHOR']);
     });
@@ -1289,8 +1415,8 @@ describe('collectPairIssues', () => {
     });
 
     it('refuses a distance that is missing', () => {
-      const withoutDistance = { ...SOUND };
-      delete (withoutDistance as Partial<typeof SOUND>).distance;
+      const withoutDistance: Record<string, unknown> = { ...SOUND };
+      delete withoutDistance.distance;
 
       expect(codesOf(protectiveWith(withoutDistance))).toEqual(['MISSING_DISTANCE']);
     });
@@ -1346,12 +1472,7 @@ describe('collectPairIssues', () => {
     // `typeof` la voit : c'est ce test qui tient ce `typeof` en place.
     it('refuses a percentage that arrived as a numeric string', () => {
       expect(
-        codesOf(
-          protectiveWith({
-            ...SOUND,
-            distance: { unit: 'PERCENT', value: '10' },
-          }),
-        ),
+        codesOf(protectiveWith({ ...SOUND, distance: { unit: 'PERCENT', value: '10' } })),
       ).toEqual(['INVALID_DISTANCE_VALUE']);
     });
 
@@ -1359,26 +1480,14 @@ describe('collectPairIssues', () => {
     // rempli, et ce qui traverserait un `typeof` mal place.
     it('refuses a distance whose value was never filled in', () => {
       expect(
-        codesOf(
-          protectiveWith({
-            ...SOUND,
-            distance: { unit: 'ATR', value: undefined },
-          }),
-        ),
+        codesOf(protectiveWith({ ...SOUND, distance: { unit: 'ATR', value: undefined } })),
       ).toEqual(['INVALID_DISTANCE_VALUE']);
     });
 
     // Les deux familles d'entrees portent le meme couple, donc les memes refus.
     it('refuses a latent entry that names neither anchor nor distance', () => {
       const issues = collectPairIssues(
-        pairWith({
-          name: 'Advanced',
-          shortname: 'advanced-rules',
-          latent: {
-            enabled: true,
-            entries: [{ side: 'LONG', orderType: 'limit', sizePercent: 100 }],
-          },
-        }),
+        pairWith(rulesStrategy({ long: { latent: [{ orderType: 'limit', sizePercent: 100 }] } })),
       );
 
       expect(issues.map((issue) => issue.code).sort()).toEqual([
@@ -1389,22 +1498,20 @@ describe('collectPairIssues', () => {
 
     it('holds latent entries to the very same contract', () => {
       const issues = collectPairIssues(
-        pairWith({
-          name: 'Advanced',
-          shortname: 'advanced-rules',
-          latent: {
-            enabled: true,
-            entries: [
-              {
-                side: 'LONG',
-                orderType: 'limit',
-                anchor: { source: 'INDICATOR', name: 'ema' },
-                atrMultiplier: 2,
-                sizePercent: 100,
-              },
-            ],
-          },
-        }),
+        pairWith(
+          rulesStrategy({
+            long: {
+              latent: [
+                {
+                  orderType: 'limit',
+                  anchor: { source: 'INDICATOR', name: 'ema' },
+                  atrMultiplier: 2,
+                  sizePercent: 100,
+                },
+              ],
+            },
+          }),
+        ),
       );
 
       expect(issues.map((issue) => issue.code).sort()).toEqual([
@@ -1413,30 +1520,6 @@ describe('collectPairIssues', () => {
         'RETIRED_INDICATOR_ANCHOR',
       ]);
     });
-  });
-
-  it('tolerates a latent/protective entry without a condition (always applies)', () => {
-    const issues = collectPairIssues(
-      pairWith({
-        name: 'Advanced',
-        shortname: 'advanced-rules',
-        latent: {
-          enabled: true,
-          entries: [
-            {
-              side: 'LONG',
-              orderType: 'limit',
-              anchor: { source: 'MARKET' },
-              distance: { unit: 'ATR', value: 1 },
-              sizePercent: 100,
-              // condition absente
-            },
-          ],
-        },
-      }),
-    );
-
-    expect(issues).toEqual([]);
   });
 });
 

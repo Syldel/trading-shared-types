@@ -1,16 +1,21 @@
 import type {
+  ExitBehavior,
   ExpressionAnchor,
   IExchangePair,
   IExchangeStrategy,
   PriceAnchor,
   PriceDistance,
   ProtectiveOrderEntry,
+  StrategySideKey,
 } from '../exchange/exchange-config.interface.js';
 import {
   ANCHOR_SOURCES,
   DISTANCE_UNITS,
   FOLLOW_MODES,
+  RULES_STRATEGY_SHORTNAME,
+  STRATEGY_SIDE_KEYS,
 } from '../exchange/exchange-config.interface.js';
+import { legacyShapeMarks } from '../exchange/strategy-migration.js';
 import {
   validateIndicatorOperand,
   type IndicatorOperandIssueCode,
@@ -94,7 +99,14 @@ export type StrategyStructureIssueCode =
   | 'MISSING_DISTANCE'
   | 'UNKNOWN_DISTANCE_UNIT'
   | 'INVALID_DISTANCE_VALUE'
-  | 'RETIRED_ATR_MULTIPLIER';
+  | 'RETIRED_ATR_MULTIPLIER'
+  | 'LEGACY_STRATEGY_SHAPE'
+  | 'RETIRED_LATENT_SIDE'
+  | 'UNSUPPORTED_LATENT_ORDER_TYPE'
+  | 'UNKNOWN_EXIT_BEHAVIOR'
+  | 'INVALID_SIDE_SIGNALS'
+  | 'SIGNALS_ON_CODED_STRATEGY'
+  | 'NOTHING_CAN_ACT';
 
 /** Anomalie de nœud ou d'opérande, située dans la structure de la stratégie. */
 export interface StrategyValidationIssue {
@@ -964,56 +976,243 @@ function collectProtectiveEntryIssues(
 }
 
 /**
- * Valide l'intégralité d'une stratégie de paire : arbres de règles, ancres et
- * conditions des ordres latents et protecteurs.
+ * L'ancienne forme, refusée en bloc : `rules`, `latent` ou `protective` à plat
+ * sur la stratégie, ou `exitBehavior` sur la paire.
  *
- * `settings` n'est volontairement pas validé. Cette fonction est fail-closed —
- * une anomalie écarte la paire du trading (voir `rejectAmbiguousPairs` dans
- * nest-trading-bot) — et aucun consommateur ne lit encore `settings` : rejeter
- * une stratégie pour un réglage sans effet couperait le trading au nom d'un
- * champ inerte. À valider le jour où une stratégie l'exploite réellement.
+ * Refusée plutôt que lue « au cas où » : une stratégie qui porte les deux
+ * formes n'a pas d'interprétation sûre, et lire l'ancienne en silence ferait
+ * vivre deux modèles. Elle se traduit par `migrateLegacyPair`, qui dit ce
+ * qu'il a fait. Une seule anomalie, et rien d'autre : valider le reste d'un
+ * objet qu'on refuse en bloc ne ferait que du bruit.
  */
-export function collectStrategyIssues(
-  strategy: IExchangeStrategy | undefined | null,
-  path = 'strategy',
+function collectLegacyShapeIssues(
+  pair: Record<string, unknown> | null,
+  strategy: Record<string, unknown> | null,
+  path: string,
 ): StrategyValidationIssue[] {
-  if (!strategy) return [];
+  // La détection vit avec la migration (`legacyShapeMarks`), pour que les deux
+  // ne divergent jamais sur ce qui est « l'ancienne forme ».
+  const fields = legacyShapeMarks(pair ?? { strategy });
+  if (fields.length === 0) return [];
 
-  const issues: StrategyValidationIssue[] = [
-    ...collectStrategyRulesIssues(strategy.rules, `${path}.rules`),
+  return [
+    {
+      path,
+      code: 'LEGACY_STRATEGY_SHAPE',
+      message:
+        `The strategy at ${path} uses the shape retired in 0.36.0 (${fields.join(', ')}). ` +
+        `A strategy is now arranged by side: long and short each carry their signals, ` +
+        `latent entries and protections, and exitBehavior belongs to the strategy. ` +
+        `Translate it with migrateLegacyPair, which reports every change it makes.`,
+    },
   ];
+}
 
-  // Ordres latents et protecteurs : ancre de prix + condition de déclenchement.
-  // `condition` absente signifie « toujours applicable » (voir
-  // `StrategyEngineService.evaluateCondition`) : ce n'est pas une anomalie.
-  const groups = [
-    { key: 'latent', entries: strategy.latent?.entries },
-    { key: 'protective', entries: strategy.protective?.entries },
-  ] as const;
+const EXIT_BEHAVIORS = [
+  'STRATEGY_SIGNAL',
+  'EXIT_ON_PROFIT_ONLY',
+  'NEVER',
+] as const satisfies readonly ExitBehavior[];
 
-  for (const group of groups) {
-    if (!Array.isArray(group.entries)) continue;
+/**
+ * Un comportement de sortie absent ou inconnu est refusé : y substituer le
+ * défaut ferait sortir, ou retenir, une position autrement que demandé.
+ */
+function collectExitBehaviorIssues(value: unknown, path: string): StrategyValidationIssue[] {
+  if (EXIT_BEHAVIORS.includes(value as ExitBehavior)) return [];
+  return [
+    {
+      path,
+      code: 'UNKNOWN_EXIT_BEHAVIOR',
+      message:
+        value === undefined
+          ? `Missing exitBehavior at ${path}: a strategy must say when a signal exit is accepted.`
+          : `Unknown exitBehavior "${String(value)}" at ${path}.`,
+      allowed: EXIT_BEHAVIORS,
+    },
+  ];
+}
 
-    group.entries.forEach((entry, index) => {
-      const entryPath = `${path}.${group.key}.entries[${index}]`;
-      issues.push(...collectAnchorIssues(entry?.anchor, `${entryPath}.anchor`));
-      issues.push(...collectDistanceIssues(entry?.distance, `${entryPath}.distance`));
-      issues.push(...collectRetiredEntryFieldIssues(entry, entryPath));
-      if (entry?.condition) {
-        issues.push(...collectRuleTreeIssues(entry.condition, `${entryPath}.condition`));
-      }
-      if (group.key === 'protective') {
-        issues.push(...collectProtectiveEntryIssues(entry as ProtectiveOrderEntry, entryPath));
-      }
+/**
+ * L'ancre, la distance, la condition et les champs retirés d'une entrée,
+ * latente ou protectrice. `condition` absente signifie « toujours applicable »
+ * (voir `StrategyEngineService.evaluateCondition`) : ce n'est pas une anomalie.
+ */
+function collectOrderEntryIssues(entry: unknown, path: string): StrategyValidationIssue[] {
+  const record = asRecord(entry);
+  const issues: StrategyValidationIssue[] = [
+    ...collectAnchorIssues(record?.anchor as PriceAnchor | undefined, `${path}.anchor`),
+    ...collectDistanceIssues(record?.distance as PriceDistance | undefined, `${path}.distance`),
+    ...collectRetiredEntryFieldIssues(entry, path),
+  ];
+  if (record?.condition) {
+    issues.push(...collectRuleTreeIssues(record.condition as RawNode, `${path}.condition`));
+  }
+  return issues;
+}
+
+/**
+ * Les deux refus propres à une entrée latente :
+ *
+ * - un `side` résiduel. Le côté est désormais celui de la `StrategySide` qui la
+ *   porte ; un `side` contraire serait ignoré en silence ;
+ * - un déclencheur (`trigger_market`, `trigger_limit`). Il passe par la route
+ *   des protections, où le gateway force `reduceOnly` : sans position, il ne
+ *   peut rien ouvrir, et rien ne le dirait. Voir
+ *   `nest-trading-bot/docs/known-gaps.md`, « Une entrée latente à déclencheur
+ *   ne peut rien ouvrir ».
+ */
+function collectLatentEntryIssues(
+  entry: unknown,
+  side: StrategySideKey,
+  path: string,
+): StrategyValidationIssue[] {
+  const record = asRecord(entry);
+  if (!record) return [];
+  const issues: StrategyValidationIssue[] = [];
+
+  if ('side' in record) {
+    issues.push({
+      path: `${path}.side`,
+      code: 'RETIRED_LATENT_SIDE',
+      message:
+        `"side" was retired from latent entries in 0.36.0 (found at ${path}). ` +
+        `An entry takes the side of the strategy half that carries it, here "${side}": ` +
+        `move it under the right side and remove the field.`,
+    });
+  }
+
+  if (record.orderType !== 'limit') {
+    issues.push({
+      path: `${path}.orderType`,
+      code: 'UNSUPPORTED_LATENT_ORDER_TYPE',
+      message:
+        `Latent entry at ${path} has orderType "${String(record.orderType)}". ` +
+        `Only "limit" can open a position today: a trigger is placed reduce-only by the gateway ` +
+        `and could never enter.`,
+      allowed: ['limit'],
     });
   }
 
   return issues;
 }
 
-/** Valide la stratégie attachée à une paire. */
+/** Une entrée compte si elle n'est pas désactivée : `enabled` absent vaut actif. */
+function isActiveEntry(entry: unknown): boolean {
+  return asRecord(entry)?.enabled !== false;
+}
+
+/**
+ * Valide l'intégralité d'une stratégie : sa forme, son comportement de sortie,
+ * et pour chaque côté ses règles de signal, ses entrées latentes et ses
+ * protections.
+ *
+ * `settings` n'est volontairement pas validé. Cette fonction est fail-closed —
+ * une anomalie écarte la paire du trading (voir `rejectUntradablePairs` dans
+ * nest-trading-bot) — et aucun consommateur ne lit encore `settings` : rejeter
+ * une stratégie pour un réglage sans effet couperait le trading au nom d'un
+ * champ inerte. À valider le jour où une stratégie l'exploite réellement.
+ *
+ * Les données viennent du réseau ou de la base : chaque champ est relu comme
+ * non typé, le type `IExchangeStrategy` ne décrivant que ce qu'un écrivain à
+ * jour produit.
+ */
+export function collectStrategyIssues(
+  strategy: IExchangeStrategy | undefined | null,
+  path = 'strategy',
+): StrategyValidationIssue[] {
+  return collectStrategyIssuesOf(null, strategy, path);
+}
+
+function collectStrategyIssuesOf(
+  pair: Record<string, unknown> | null,
+  strategy: IExchangeStrategy | undefined | null,
+  path: string,
+): StrategyValidationIssue[] {
+  const raw = asRecord(strategy);
+  if (!raw) return collectLegacyShapeIssues(pair, null, path);
+
+  const legacy = collectLegacyShapeIssues(pair, raw, path);
+  if (legacy.length > 0) return legacy;
+
+  const issues = collectExitBehaviorIssues(raw.exitBehavior, `${path}.exitBehavior`);
+  const isRulesStrategy = raw.shortname === RULES_STRATEGY_SHORTNAME;
+  let canAct = !isRulesStrategy; // une stratégie codée en dur décide par son code
+
+  for (const side of STRATEGY_SIDE_KEYS) {
+    const half = asRecord(raw[side]);
+    if (!half) continue;
+    const sidePath = `${path}.${side}`;
+
+    const signals = asRecord(half.signals);
+    if (half.signals !== undefined) {
+      if (!signals || typeof signals.enabled !== 'boolean') {
+        issues.push({
+          path: `${sidePath}.signals`,
+          code: 'INVALID_SIDE_SIGNALS',
+          message:
+            `Signals at ${sidePath}.signals must be an object with a boolean "enabled": ` +
+            `disabled rules never enter nor exit, and that must be said, not guessed.`,
+        });
+      } else if (!isRulesStrategy) {
+        issues.push({
+          path: `${sidePath}.signals`,
+          code: 'SIGNALS_ON_CODED_STRATEGY',
+          message:
+            `Strategy "${String(raw.shortname)}" decides in code: the signals at ` +
+            `${sidePath}.signals would be ignored. Only "${RULES_STRATEGY_SHORTNAME}" runs signal rules.`,
+        });
+      } else {
+        issues.push(
+          ...collectRuleTreeIssues(signals.entry as RawNode, `${sidePath}.signals.entry`),
+        );
+        if (signals.exit) {
+          issues.push(
+            ...collectRuleTreeIssues(signals.exit as RawNode, `${sidePath}.signals.exit`),
+          );
+        }
+        if (signals.enabled === true) canAct = true;
+      }
+    }
+
+    if (Array.isArray(half.latent)) {
+      half.latent.forEach((entry, index) => {
+        const entryPath = `${sidePath}.latent[${index}]`;
+        issues.push(...collectOrderEntryIssues(entry, entryPath));
+        issues.push(...collectLatentEntryIssues(entry, side, entryPath));
+        if (isActiveEntry(entry)) canAct = true;
+      });
+    }
+
+    if (Array.isArray(half.protective)) {
+      half.protective.forEach((entry, index) => {
+        const entryPath = `${sidePath}.protective[${index}]`;
+        issues.push(...collectOrderEntryIssues(entry, entryPath));
+        issues.push(...collectProtectiveEntryIssues(entry as ProtectiveOrderEntry, entryPath));
+        if (isActiveEntry(entry)) canAct = true;
+      });
+    }
+  }
+
+  if (!canAct) {
+    issues.push({
+      path,
+      code: 'NOTHING_CAN_ACT',
+      message:
+        `The strategy at ${path} can neither open nor protect a position: no side has ` +
+        `enabled signals, an active latent entry or an active protection.`,
+    });
+  }
+
+  return issues;
+}
+
+/**
+ * Valide la stratégie attachée à une paire, et la paire elle-même pour ce qui
+ * la concerne : un `exitBehavior` resté sur la paire est l'ancienne forme.
+ */
 export function collectPairIssues(pair: IExchangePair): StrategyValidationIssue[] {
-  return collectStrategyIssues(pair.strategy, `${pair.name}.strategy`);
+  return collectStrategyIssuesOf(asRecord(pair), pair.strategy, `${pair.name}.strategy`);
 }
 
 /** Rend un ensemble d'anomalies lisible sur une seule ligne de log. */

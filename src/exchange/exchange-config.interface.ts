@@ -2,53 +2,118 @@ import type { ChartInterval } from '../chart.type.js';
 import type {
   Operand,
   RuleNode,
+  SideRules,
   StrategyRules,
   StrategySettings,
 } from '../strategies/strategy-engine.type.js';
 
 export type ExitBehavior = 'STRATEGY_SIGNAL' | 'EXIT_ON_PROFIT_ONLY' | 'NEVER';
 
+/**
+ * Le comportement de sortie quand une stratégie n'en nomme aucun : celui du
+ * moteur du bot avant que le champ existe (`pair.exitBehavior || 'STRATEGY_SIGNAL'`).
+ * La migration de l'ancienne forme l'écrit explicitement, et le dit.
+ */
+export const DEFAULT_EXIT_BEHAVIOR: ExitBehavior = 'STRATEGY_SIGNAL';
+
+/**
+ * Le seul `shortname` dont le bot exécute des règles de signal. Les autres
+ * (`oracle-flow-reversion`) sont codés en dur : leur code décide, et des
+ * `signals` y seraient ignorés — la validation les refuse donc.
+ */
+export const RULES_STRATEGY_SHORTNAME = 'advanced-rules';
+
 // ─── CORE STRATEGY STRUCTURE ─────────────────────────────────────────────────
 
 /**
- * La stratégie **configurée par un utilisateur** pour une paire : uniquement
- * des données métier, aucune métadonnée d'affichage.
+ * ============================================================================
+ * 🧱 UNE STRATÉGIE, RANGÉE PAR CÔTÉ (depuis 0.36.0)
+ *
+ * La stratégie **configurée par un utilisateur** : uniquement des données
+ * métier, aucune métadonnée d'affichage. Elle dit **quoi faire** — ses règles
+ * de signal, ses entrées latentes, ses protections et quand une sortie est
+ * acceptée. La paire (`IExchangePair`) dit où, à quel intervalle et pour
+ * combien elle s'applique.
+ *
+ * Avant 0.36.0, `rules`, `latent` et `protective` étaient trois blocs à plat,
+ * `exitBehavior` vivait sur la paire, et une protection servait aux deux côtés
+ * avec la même ancre : un stop ancré sur `bb.lower` protégeait un long et se
+ * posait du mauvais côté pour un short. Chaque côté porte désormais les siens.
+ * La décision et ses raisons : `hyperliquid-mobile/docs/strategies/strategy-model.md`.
+ * L'ancienne forme est refusée par la validation (`LEGACY_STRATEGY_SHAPE`) et se
+ * traduit par `migrateLegacyPair`, jamais en silence.
  *
  * À ne pas confondre avec `StrategyMeta` (`exchange-meta.type.ts`), qui décrit
- * comment construire une stratégie dans un formulaire — quels champs existent,
- * leurs libellés et leurs valeurs par défaut. La distinction est structurante :
- * ces deux objets ont été confondus par le passé, ce qui menait un même champ
- * (`default`) à signifier « valeur initiale du formulaire » côté frontend et
- * « les règles configurées par l'utilisateur » côté backend.
- *
- * Correspondance entre les deux : chaque paramètre `rule-builder` de
- * `StrategyMeta` alimente une branche de `rules` ; chaque paramètre
- * `number` / `boolean` / `select` alimente une entrée de `settings`.
+ * comment construire une stratégie dans un formulaire. Chaque paramètre
+ * `rule-builder` de `StrategyMeta` alimente les `signals` d'un côté ; chaque
+ * paramètre `number` / `boolean` / `select` alimente une entrée de `settings`.
+ * ============================================================================
  */
 export interface IExchangeStrategy {
   name: string;
   shortname: string;
   description?: string;
-  /** Arbres de règles. Absent pour les stratégies codées en dur (non `advanced-rules`). */
-  rules?: StrategyRules;
   /** Réglages scalaires. Voir `StrategySettings`. */
   settings?: StrategySettings;
-  latent?: LatentOrderStrategy;
-  protective?: ProtectiveOrderStrategy;
+  /**
+   * Quand une sortie décidée par un signal est acceptée. Sur la stratégie et
+   * non sur la paire : il change ce que fait la stratégie, donc ce qu'un
+   * backtest en rapporte.
+   */
+  exitBehavior: ExitBehavior;
+  long?: StrategySide;
+  short?: StrategySide;
 }
+
+/**
+ * Tout ce qu'une stratégie fait d'un côté.
+ *
+ * Un côté **absent** ne fait rien : ni entrée, ni protection d'une position de
+ * ce côté. C'est différent d'un côté dont les règles sont **désactivées**, qui
+ * garde ses latents et ses protections.
+ */
+export interface StrategySide {
+  /** Absent pour une stratégie codée en dur, ou un côté sans règle de signal. */
+  signals?: SideSignals;
+  latent?: LatentOrderEntry[];
+  /** Les protections d'une position de **ce** côté, ancres comprises. */
+  protective?: ProtectiveOrderEntry[];
+}
+
+/**
+ * Les règles de signal d'un côté, et si elles décident.
+ *
+ * ⚠️ `enabled: false` ne veut **pas** dire « plus de signal ». Des règles
+ * désactivées n'entrent pas et **ne font jamais sortir** ; des règles actives
+ * dont le signal est retombé font sortir, selon `exitBehavior`. Confondre les
+ * deux fermerait une position ouverte par un latent au passage suivant.
+ */
+export interface SideSignals extends SideRules {
+  enabled: boolean;
+}
+
+/** Le côté d'une position, ou d'une moitié de stratégie. */
+export type StrategySideKey = 'long' | 'short';
+
+export const STRATEGY_SIDE_KEYS = ['long', 'short'] as const satisfies readonly StrategySideKey[];
 
 export type IExchange = {
   enabled?: boolean;
   pairs: IExchangePair[];
 };
 
+/**
+ * L'application d'une stratégie à un marché : où, à quel intervalle, pour
+ * combien, et si elle est active. L'intervalle reste ici et non sur la
+ * stratégie, par décision : la même stratégie peut s'essayer en 15m comme en 4h.
+ */
 export type IExchangePair = {
   name: string;
   ratio: number;
   enabled?: boolean;
   interval: ChartInterval;
+  /** Une copie figée : éditer la bibliothèque ne change pas ce qu'un bot exécute. */
   strategy?: IExchangeStrategy;
-  exitBehavior?: ExitBehavior;
 };
 
 // ─── ANCHORING SYSTEM ────────────────────────────────────────────────────────
@@ -139,21 +204,23 @@ export interface PriceDistance {
 
 // ─── LATENT ORDERS (HORS POSITION) ───────────────────────────────────────────
 
-/** Configuration schema for individual resting or non-position trigger entry setups. */
+/**
+ * Une entrée posée d'avance au carnet. Son côté est celui de la `StrategySide`
+ * qui la porte : le champ `side` d'avant 0.36.0 est refusé s'il reparaît.
+ *
+ * ⚠️ Seul `limit` peut ouvrir une position aujourd'hui : un déclencheur passe
+ * par la route des protections, où le gateway force `reduceOnly`. La validation
+ * le refuse (`UNSUPPORTED_LATENT_ORDER_TYPE`) ; voir
+ * `nest-trading-bot/docs/known-gaps.md`, « Une entrée latente à déclencheur ne
+ * peut rien ouvrir ».
+ */
 export interface LatentOrderEntry {
   enabled?: boolean;
-  side: 'LONG' | 'SHORT';
   orderType: OrderExecutionType;
   anchor: PriceAnchor;
   condition?: RuleNode;
   distance: PriceDistance;
   sizePercent: number;
-}
-
-/** Strategic parent schema handling latent entry setups before active execution. */
-export interface LatentOrderStrategy {
-  enabled?: boolean;
-  entries: LatentOrderEntry[];
 }
 
 // ─── Protective order types ───────────────────────────────────────────────────
@@ -226,7 +293,31 @@ export interface ProtectiveOrderEntry {
   boundedByEntry?: boolean;
 }
 
-export interface ProtectiveOrderStrategy {
-  enabled?: boolean;
-  entries: ProtectiveOrderEntry[];
+/**
+ * Les règles de signal d'une stratégie, sous la forme que le moteur évalue :
+ * les seuls côtés dont les `signals` sont **actifs**. Un côté désactivé n'y
+ * figure pas, si bien que le moteur ne lui produit aucun signal — c'est au
+ * décideur de sortie de ne pas lire cette absence comme « plus de signal »
+ * (voir `SideSignals`).
+ */
+export function signalRulesOf(
+  strategy: Pick<IExchangeStrategy, 'long' | 'short'> | undefined | null,
+): StrategyRules {
+  const rules: StrategyRules = {};
+  for (const key of STRATEGY_SIDE_KEYS) {
+    const signals = strategy?.[key]?.signals;
+    if (!signals?.enabled) continue;
+    rules[key] = signals.exit
+      ? { entry: signals.entry, exit: signals.exit }
+      : { entry: signals.entry };
+  }
+  return rules;
+}
+
+/** Vrai si les règles de signal de ce côté décident. */
+export function sideSignalsEnabled(
+  strategy: Pick<IExchangeStrategy, 'long' | 'short'> | undefined | null,
+  side: StrategySideKey,
+): boolean {
+  return strategy?.[side]?.signals?.enabled === true;
 }

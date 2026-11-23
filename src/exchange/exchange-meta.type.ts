@@ -35,7 +35,8 @@ interface BaseStrategyParameter {
  * `defaultValue` signifie bien ici « valeur pré-remplie du champ », et rien
  * d'autre — même convention que `IndicatorParameter`. La valeur *saisie* par
  * l'utilisateur n'est jamais stockée ici : elle atterrit dans
- * `IExchangeStrategy.rules` ou `IExchangeStrategy.settings`.
+ * les `signals` d'un côté (`IExchangeStrategy.long` / `.short`) ou dans
+ * `IExchangeStrategy.settings`.
  */
 export type StrategyParameter =
   | (BaseStrategyParameter & {
