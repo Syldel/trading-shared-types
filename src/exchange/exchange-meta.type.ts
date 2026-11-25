@@ -138,4 +138,32 @@ export interface ExchangesMetaResponse {
   /** Fonctions combinatoires disponibles pour un opérande `fn` (voir `FUNCTION_REGISTRY`). */
   functions: FunctionMetadata[];
   strategyFormSchema: StrategyFormSchema;
+  /**
+   * Quand le bot évalue chaque intervalle qu'il automatise (0.37.0).
+   *
+   * Servi, et non recopié par le client : c'est la règle du catalogue. Une
+   * cadence recopiée dans l'app dériverait en silence le jour où le bot la
+   * change, et l'app annoncerait une heure de passage fausse à l'instant où
+   * l'utilisateur pose un ordre qu'un passage peut annuler. `nextPassAt` en
+   * déduit l'instant suivant.
+   *
+   * ⚠️ Absent d'un bot antérieur à 0.37.0 : un client doit le traiter comme
+   * inconnu et le dire, jamais supposer une cadence.
+   */
+  passSchedules: PassScheduleMeta[];
+}
+
+/**
+ * La cadence d'un intervalle : un passage toutes les `everyMinutes` minutes,
+ * comptées depuis minuit UTC, à la seconde `atSecond` de la minute.
+ *
+ * Minuit UTC et non le fuseau du serveur : les bougies d'Hyperliquid s'alignent
+ * sur UTC. `everyMinutes` divise donc toujours 1440 — un jour UTC compte
+ * exactement 1440 minutes, les secondes intercalaires n'existant pas dans le
+ * temps Unix —, et la cadence s'aligne aussi bien sur l'époque Unix.
+ */
+export interface PassScheduleMeta {
+  interval: ChartInterval;
+  everyMinutes: number;
+  atSecond: number;
 }
