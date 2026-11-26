@@ -101,9 +101,9 @@ export interface SideRules {
 }
 
 /**
- * Les arbres de règles d'une stratégie, sous leur forme **unique** : c'est
- * exactement cet objet qui est stocké dans la configuration utilisateur,
- * validé, envoyé à `POST /analysis` pour backtest, et exécuté par le moteur.
+ * Les arbres de règles d'une stratégie, tels que le moteur les évalue (`signalRulesOf` les tire
+ * des `signals` activés d'une stratégie par côté). Depuis 0.38.0, `POST /analysis` reçoit le bloc
+ * entier (`AnalysisStrategyRequest.strategy`), et non plus cet objet seul.
  *
  * Les deux côtés sont optionnels — une stratégie peut n'exploiter que le long
  * ou que le short — mais une stratégie `advanced-rules` sans aucun des deux
@@ -146,8 +146,13 @@ export type PositionSide = (typeof POSITION_SIDES)[number];
  * (`tradeProfitPercent`, `cumulativeProfitPercent`) arrondis à deux décimales
  * par le moteur : le côté pouvait manquer sans que le compilateur le voie — le
  * mobile le remplaçait alors par LONG, en silence —, et la somme d'arrondis
- * accumulait une erreur invisible. Les chiffres se dérivent désormais des prix,
- * sans arrondi, par `buildBacktestReport`.
+ * accumulait une erreur invisible.
+ *
+ * ⚠️ **Ce que la stratégie signale, pas ce qui a été tenu** (depuis 0.38.0). Le backtest simule le
+ * bloc entier — une position à la fois, les retournements, `exitBehavior`, les latents et les
+ * protections — et ses positions peuvent s'écarter de cette timeline : un stop ferme avant le
+ * signal de sortie, une sortie retenue laisse la position ouverte. Ce qui a été tenu se lit dans
+ * `BacktestReport.trades` et `openPositions`.
  */
 export interface TimelineSignal {
   /** Temps d'ouverture (ms) de la bougie dont l'évaluation a produit le signal. */

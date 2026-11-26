@@ -6,25 +6,25 @@ import {
   perpFeePerSide,
   measureDrawdowns,
 } from './backtest-report.js';
-import type { BacktestReportInput } from './backtest-report.js';
-import type { PositionSide, TimelineSignal } from './strategy-engine.type.js';
+import type {
+  BacktestAnomaly,
+  BacktestExitLeg,
+  BacktestFees,
+  SimulatedPosition,
+} from './backtest-report.js';
+import type { PositionSide } from './strategy-engine.type.js';
 
 /**
  * Le rapport est ce qu'on lit pour juger une stratégie avant de la confier au
  * bot. Chaque test fixe une règle dont la violation ferait lire un chiffre faux
  * comme un chiffre vrai.
+ *
+ * Depuis 0.38.0, il mesure les **positions** qu'une simulation lui rend, et ne rejoue plus de
+ * signaux. Les tests de mesure (drawdowns, achat-conservation, exposition) se lisent donc sur des
+ * positions écrites à la main ; `events` les décrit comme des allers-retours entrés et sortis sur
+ * signal, à la clôture, ce que chacun de ces tests supposait déjà.
  */
 const H = 3_600_000;
-
-/**
- * Les tests de mecanique - rejeu des positions, anomalies, chevauchement - ne
- * parlent pas de frais : `feePerSide: 0` les laisse comparer brut et net sans
- * repeter un palier a chaque appel. Les frais ont leurs propres tests, ou le
- * palier est explicite.
- */
-function buildReport(input: Omit<BacktestReportInput, 'feePerSide'>) {
-  return buildBacktestReport({ ...input, feePerSide: 0 });
-}
 
 /**
  * Une bougie horaire avec sa mèche. Le `candles` ci-dessous les fait plates
@@ -47,23 +47,112 @@ function candles(...closes: number[]): AnalysisCandle[] {
   }));
 }
 
-const enter = (side: PositionSide, hour: number, price: number): TimelineSignal => ({
-  time: hour * H,
-  signal: 'ENTER',
+interface Event {
+  kind: 'enter' | 'exit';
+  side: PositionSide;
+  hour: number;
+  price: number;
+}
+
+const enter = (side: PositionSide, hour: number, price: number): Event => ({
+  kind: 'enter',
   side,
+  hour,
   price,
 });
-const exit = (side: PositionSide, hour: number, price: number): TimelineSignal => ({
-  time: hour * H,
-  signal: 'EXIT',
+const exit = (side: PositionSide, hour: number, price: number): Event => ({
+  kind: 'exit',
   side,
+  hour,
   price,
 });
+
+/** Une sortie entière ou partielle ; sur signal et en taker par défaut. */
+function leg(
+  hour: number,
+  price: number,
+  overrides: Partial<BacktestExitLeg> = {},
+): BacktestExitLeg {
+  return {
+    time: hour * H,
+    price,
+    fraction: 1,
+    reason: 'signal',
+    role: 'taker',
+    decidedByConvention: false,
+    ...overrides,
+  };
+}
+
+/** Une position entrée sur signal, en taker, sur toute l'allocation, sauf précision. */
+function position(
+  side: PositionSide,
+  hour: number,
+  price: number,
+  exits: BacktestExitLeg[] = [],
+  overrides: Partial<SimulatedPosition> = {},
+): SimulatedPosition {
+  return {
+    side,
+    entryTime: hour * H,
+    entryPrice: price,
+    entryKind: 'signal',
+    entryRole: 'taker',
+    size: 1,
+    entryDecidedByConvention: false,
+    exits,
+    ...overrides,
+  };
+}
+
+/** Des allers-retours sur signal, chacun refermé par une seule sortie de toute la position. */
+function positionsOf(events: readonly Event[]): SimulatedPosition[] {
+  const positions: SimulatedPosition[] = [];
+  const open = new Map<PositionSide, SimulatedPosition>();
+  for (const event of events) {
+    if (event.kind === 'enter') {
+      const opened = position(event.side, event.hour, event.price);
+      open.set(event.side, opened);
+      positions.push(opened);
+    } else {
+      open.get(event.side)!.exits.push(leg(event.hour, event.price));
+      open.delete(event.side);
+    }
+  }
+  return positions;
+}
+
+const NO_FEES: BacktestFees = { maker: 0, taker: 0 };
+
+/**
+ * Les tests de mesure ne parlent pas de frais : des frais nuls les laissent comparer brut et net
+ * sans répéter un palier à chaque appel. Les frais ont leurs propres tests, où le palier est
+ * explicite.
+ */
+function buildReport(input: {
+  events?: readonly Event[];
+  positions?: readonly SimulatedPosition[];
+  candles: readonly AnalysisCandle[];
+  from: number;
+  taker?: number;
+  maker?: number;
+  blockedExits?: number;
+  anomalies?: readonly BacktestAnomaly[];
+}) {
+  return buildBacktestReport({
+    positions: input.positions ?? positionsOf(input.events ?? []),
+    candles: input.candles,
+    from: input.from,
+    fees: { maker: input.maker ?? 0, taker: input.taker ?? 0 },
+    simulation: { blockedExits: input.blockedExits ?? 0 },
+    ...(input.anomalies ? { anomalies: input.anomalies } : {}),
+  });
+}
 
 describe('buildBacktestReport — trades and returns', () => {
   it('reports an empty strategy as zero trades, no win rate and a flat curve', () => {
     const report = buildReport({
-      signals: [],
+      events: [],
       candles: candles(100, 101),
       from: H,
     });
@@ -81,7 +170,7 @@ describe('buildBacktestReport — trades and returns', () => {
   // Le moteur arrondissait chaque trade à 2 décimales avant de les additionner.
   it('computes each return from the prices, without rounding', () => {
     const report = buildReport({
-      signals: [enter('LONG', 1, 100), exit('LONG', 2, 101.2345)],
+      events: [enter('LONG', 1, 100), exit('LONG', 2, 101.2345)],
       candles: candles(100, 101.2345),
       from: H,
     });
@@ -92,7 +181,7 @@ describe('buildBacktestReport — trades and returns', () => {
 
   it('counts a falling price as a gain on a short', () => {
     const report = buildReport({
-      signals: [enter('SHORT', 1, 100), exit('SHORT', 2, 90)],
+      events: [enter('SHORT', 1, 100), exit('SHORT', 2, 90)],
       candles: candles(100, 90),
       from: H,
     });
@@ -106,7 +195,7 @@ describe('buildBacktestReport — trades and returns', () => {
 
   it('separates wins, losses and exactly flat trades', () => {
     const report = buildReport({
-      signals: [
+      events: [
         enter('LONG', 1, 100),
         exit('LONG', 2, 110),
         enter('LONG', 3, 100),
@@ -130,7 +219,7 @@ describe('buildBacktestReport — trades and returns', () => {
   // Additionné, pas composé : +10 % puis −10 % font 0, pas −1 %.
   it('adds returns trade after trade at constant size', () => {
     const report = buildReport({
-      signals: [
+      events: [
         enter('LONG', 1, 100),
         exit('LONG', 2, 110),
         enter('LONG', 3, 100),
@@ -149,7 +238,7 @@ describe('buildBacktestReport — reporting window', () => {
   // invisibles à l'écran.
   it('ignores a trade entirely before the window', () => {
     const report = buildReport({
-      signals: [enter('LONG', 1, 100), exit('LONG', 2, 120)],
+      events: [enter('LONG', 1, 100), exit('LONG', 2, 120)],
       candles: candles(100, 120, 120, 120),
       from: 3 * H,
     });
@@ -161,7 +250,7 @@ describe('buildBacktestReport — reporting window', () => {
 
   it('counts a trade opened exactly at the start of the window', () => {
     const report = buildReport({
-      signals: [enter('LONG', 2, 100), exit('LONG', 3, 105)],
+      events: [enter('LONG', 2, 100), exit('LONG', 3, 105)],
       candles: candles(90, 100, 105),
       from: 2 * H,
     });
@@ -171,7 +260,7 @@ describe('buildBacktestReport — reporting window', () => {
 
   it('reports a position opened before the window apart, and out of every figure', () => {
     const report = buildReport({
-      signals: [enter('LONG', 1, 100), exit('LONG', 3, 150)],
+      events: [enter('LONG', 1, 100), exit('LONG', 3, 150)],
       candles: candles(100, 120, 150),
       from: 2 * H,
     });
@@ -192,7 +281,7 @@ describe('buildBacktestReport — reporting window', () => {
 
   it('keeps a carried position that never closes, with no exit', () => {
     const report = buildReport({
-      signals: [enter('SHORT', 1, 100)],
+      events: [enter('SHORT', 1, 100)],
       candles: candles(100, 90),
       from: 2 * H,
     });
@@ -211,7 +300,7 @@ describe('buildBacktestReport — reporting window', () => {
 
   it('reports the window bounds from the candles it covers', () => {
     const report = buildReport({
-      signals: [],
+      events: [],
       candles: candles(1, 2, 3),
       from: 2 * H,
     });
@@ -223,7 +312,7 @@ describe('buildBacktestReport — reporting window', () => {
 
   it('has no end and no curve when the window holds no candle', () => {
     const report = buildReport({
-      signals: [],
+      events: [],
       candles: candles(1, 2),
       from: 10 * H,
     });
@@ -233,14 +322,14 @@ describe('buildBacktestReport — reporting window', () => {
   });
 
   it('refuses a window start that is not a timestamp', () => {
-    expect(() => buildReport({ signals: [], candles: [], from: Number.NaN })).toThrow(/from/);
+    expect(() => buildReport({ events: [], candles: [], from: Number.NaN })).toThrow(/from/);
   });
 });
 
 describe('buildBacktestReport — open positions and the curve', () => {
   it('marks a position still open at the last close, outside the trade count', () => {
     const report = buildReport({
-      signals: [enter('LONG', 1, 100)],
+      events: [enter('LONG', 1, 100)],
       candles: candles(100, 104),
       from: H,
     });
@@ -250,6 +339,10 @@ describe('buildBacktestReport — open positions and the curve', () => {
         side: 'LONG',
         entryTime: H,
         entryPrice: 100,
+        entryKind: 'signal',
+        size: 1,
+        exits: [],
+        remaining: 1,
         markTime: 2 * H,
         markPrice: 104,
         unrealizedGrossPercent: 4,
@@ -269,7 +362,7 @@ describe('buildBacktestReport — open positions and the curve', () => {
   // refermé à +1 % a exposé à −8 %, et le drawdown doit le dire.
   it('measures the drawdown on unrealized losses, not only on closed trades', () => {
     const report = buildReport({
-      signals: [enter('LONG', 1, 100), exit('LONG', 4, 101)],
+      events: [enter('LONG', 1, 100), exit('LONG', 4, 101)],
       candles: candles(100, 95, 92, 101),
       from: H,
     });
@@ -285,7 +378,7 @@ describe('buildBacktestReport — open positions and the curve', () => {
 
   it('measures a drawdown from the highest peak reached before it', () => {
     const report = buildReport({
-      signals: [enter('LONG', 1, 100)],
+      events: [enter('LONG', 1, 100)],
       candles: candles(100, 110, 104, 107),
       from: H,
     });
@@ -316,7 +409,7 @@ describe('buildBacktestReport — open positions and the curve', () => {
      * et c'est ce que mesurera une durée de drawdown.
      */
     const report = buildReport({
-      signals: [enter('LONG', 1, 100)],
+      events: [enter('LONG', 1, 100)],
       candles: candles(100, 110, 110, 105),
       from: H,
     });
@@ -330,7 +423,7 @@ describe('buildBacktestReport — open positions and the curve', () => {
     // `peakTime` à `null` ici. Le sommet est la bougie d'entrée, même si le
     // compte est vidé aussitôt.
     const report = buildReport({
-      signals: [enter('SHORT', 1, 100)],
+      events: [enter('SHORT', 1, 100)],
       candles: candles(100, 300),
       from: H,
     });
@@ -344,7 +437,7 @@ describe('buildBacktestReport — open positions and the curve', () => {
     // le même creux. Un short à 100 vaut exactement zéro à 200, puis négatif à
     // 300 — c'est le premier moment de la ruine qui compte.
     const report = buildReport({
-      signals: [enter('SHORT', 1, 100)],
+      events: [enter('SHORT', 1, 100)],
       candles: candles(100, 200, 300),
       from: H,
     });
@@ -358,7 +451,7 @@ describe('buildBacktestReport — open positions and the curve', () => {
     // inatteignable : un short entré à 100 et porté jusqu'à 250 perd 150 points,
     // soit une fois et demie la mise.
     const report = buildReport({
-      signals: [enter('SHORT', 1, 100)],
+      events: [enter('SHORT', 1, 100)],
       candles: candles(100, 150, 250),
       from: H,
     });
@@ -369,7 +462,7 @@ describe('buildBacktestReport — open positions and the curve', () => {
 
   it('has no drawdown on a curve that never falls', () => {
     const report = buildReport({
-      signals: [enter('LONG', 1, 100)],
+      events: [enter('LONG', 1, 100)],
       candles: candles(100, 101, 102),
       from: H,
     });
@@ -383,7 +476,7 @@ describe('buildBacktestReport — open positions and the curve', () => {
 
   it('books a trade as realized on its exit candle, not also as unrealized', () => {
     const report = buildReport({
-      signals: [enter('LONG', 1, 100), exit('LONG', 2, 110)],
+      events: [enter('LONG', 1, 100), exit('LONG', 2, 110)],
       candles: candles(100, 110, 130),
       from: H,
     });
@@ -392,10 +485,10 @@ describe('buildBacktestReport — open positions and the curve', () => {
   });
 });
 
-describe('buildBacktestReport — long and short together', () => {
-  it('adds both sides into a total when they never overlap', () => {
+describe('buildBacktestReport — one position at a time, as the bot holds', () => {
+  it('adds both sides into a total', () => {
     const report = buildReport({
-      signals: [
+      events: [
         enter('LONG', 1, 100),
         exit('LONG', 2, 110),
         enter('SHORT', 3, 100),
@@ -405,16 +498,15 @@ describe('buildBacktestReport — long and short together', () => {
       from: H,
     });
 
-    expect(report.overlap).toEqual({ candles: 0, firstTime: null });
     expect(report.total).toMatchObject({ trades: 2, realizedNetPercent: 15 });
     expect(report.equity.at(-1)?.total).toBe(15);
   });
 
   // Un retournement sur la même bougie est ce que le bot sait faire : sortir du
   // long et entrer short au même passage. Ce n'est pas un chevauchement.
-  it('does not treat a reversal on the same candle as an overlap', () => {
+  it('accepts a reversal on the same candle', () => {
     const report = buildReport({
-      signals: [
+      events: [
         enter('LONG', 1, 100),
         exit('LONG', 2, 105),
         enter('SHORT', 2, 105),
@@ -424,15 +516,19 @@ describe('buildBacktestReport — long and short together', () => {
       from: H,
     });
 
-    expect(report.overlap.candles).toBe(0);
-    expect(report.total).not.toBeNull();
+    expect(report.anomalies).toEqual([]);
+    expect(report.total.trades).toBe(2);
   });
 
-  // Le bot ne tient qu'une position par paire : un total qui additionne un long
-  // et un short ouverts ensemble décrit un résultat qu'il ne peut pas obtenir.
-  it('refuses a total when long and short are open at the same time', () => {
+  /**
+   * Le bot ne tient qu'une position par paire. Le rejeu d'avant 0.38.0 faisait vivre un long et un
+   * short ensemble, puis rendait `total: null` ; une simulation qui en rendrait encore deux se
+   * tromperait, et additionner les deux décrirait un résultat impossible. La seconde est écartée,
+   * et c'est dit.
+   */
+  it('ignores a position opened over the previous one, and says so', () => {
     const report = buildReport({
-      signals: [
+      events: [
         enter('LONG', 1, 100),
         enter('SHORT', 2, 102),
         exit('SHORT', 3, 100),
@@ -442,102 +538,120 @@ describe('buildBacktestReport — long and short together', () => {
       from: H,
     });
 
-    // Le short est tenu de la clôture de 2h à celle de 3h : une période, pendant
-    // laquelle le long est aussi ouvert. La bougie de sortie ne compte pas.
-    expect(report.overlap).toEqual({ candles: 1, firstTime: 2 * H });
-    expect(report.total).toBeNull();
-    expect(report.equity.every((p) => p.total === null)).toBe(true);
+    expect(report.anomalies).toMatchObject([
+      { code: 'OVERLAPPING_POSITION', time: 2 * H, side: 'SHORT' },
+    ]);
     expect(report.long.trades).toBe(1);
-    expect(report.short.trades).toBe(1);
+    expect(report.short.trades).toBe(0);
   });
 
-  it('sees an overlap with a position carried into the window', () => {
+  // Une position encore ouverte occupe la paire jusqu'au bout de la fenêtre.
+  it('sees an overlap with a position that never closes', () => {
     const report = buildReport({
-      signals: [enter('LONG', 1, 100), enter('SHORT', 2, 100), exit('SHORT', 3, 99)],
+      events: [enter('LONG', 1, 100), enter('SHORT', 2, 100), exit('SHORT', 3, 99)],
       candles: candles(100, 100, 99),
       from: 2 * H,
     });
 
-    expect(report.overlap.candles).toBe(1);
-    expect(report.total).toBeNull();
+    expect(report.anomalies.map((a) => a.code)).toEqual(['OVERLAPPING_POSITION']);
+    expect(report.carriedIn).toHaveLength(1);
+    expect(report.short.trades).toBe(0);
   });
 });
 
 describe('buildBacktestReport — anomalies are listed, never absorbed', () => {
-  it('lists an exit with no open position and ignores it', () => {
+  // La donnée voyage : le type ne garantit rien à l'exécution.
+  it('ignores a position it cannot measure, and says why', () => {
     const report = buildReport({
-      signals: [exit('LONG', 1, 100)],
-      candles: candles(100),
-      from: H,
-    });
-
-    expect(report.anomalies).toMatchObject([{ code: 'EXIT_WITHOUT_ENTRY', time: H, side: 'LONG' }]);
-    expect(report.trades).toEqual([]);
-  });
-
-  it('lists a second entry on an open side and keeps the first one', () => {
-    const report = buildReport({
-      signals: [enter('LONG', 1, 100), enter('LONG', 2, 120), exit('LONG', 3, 110)],
-      candles: candles(100, 120, 110),
-      from: H,
-    });
-
-    expect(report.anomalies).toMatchObject([{ code: 'ENTER_WHILE_OPEN', time: 2 * H }]);
-    expect(report.trades).toMatchObject([{ entryPrice: 100, exitPrice: 110 }]);
-  });
-
-  // La donnée arrive par le réseau : le type ne garantit rien à l'exécution.
-  it('lists a signal with an unknown side or an unusable price', () => {
-    const report = buildReport({
-      signals: [
-        {
-          time: H,
-          signal: 'ENTER',
-          side: 'BOTH',
-          price: 100,
-        } as unknown as TimelineSignal,
-        { time: H, signal: 'ENTER', side: 'LONG', price: 0 },
-        { time: H, signal: 'ENTER', side: 'LONG', price: Number.NaN },
+      positions: [
+        position('BOTH' as unknown as PositionSide, 1, 100),
+        position('LONG', 1, 0),
+        position('LONG', 1, 100, [], { size: 0 }),
+        position('LONG', 1, 100, [], { size: 1.5 }),
+        position('LONG', 1, 100, [], { entryKind: 'manual' as unknown as 'signal' }),
+        position('LONG', 1, 100, [], { entryRole: 'both' as unknown as 'taker' }),
       ],
       candles: candles(100),
       from: H,
     });
 
-    expect(report.anomalies.map((a) => a.code)).toEqual([
-      'INVALID_SIGNAL',
-      'INVALID_SIGNAL',
-      'INVALID_SIGNAL',
-    ]);
+    expect(report.anomalies.map((a) => a.code)).toEqual(Array(6).fill('INVALID_POSITION'));
     expect(report.anomalies[0]?.side).toBeNull();
     expect(report.openPositions).toEqual([]);
   });
 
-  // Des signaux en secondes face à des bougies en millisecondes ne se
-  // rencontreraient jamais : le dire plutôt que calculer à côté.
-  it('lists a signal that matches no candle, but still counts it', () => {
+  it('ignores a position whose exits are out of order, unknown, or add up to more than it', () => {
     const report = buildReport({
-      signals: [
-        enter('LONG', 1, 100),
-        { time: 2 * H + 1, signal: 'EXIT', side: 'LONG', price: 110 },
+      positions: [
+        position('LONG', 2, 100, [leg(1, 100)]),
+        position('LONG', 2, 100, [leg(3, 100, { fraction: 0.5 }), leg(2, 100, { fraction: 0.5 })]),
+        position('LONG', 2, 100, [leg(3, 100, { reason: 'liquidation' as unknown as 'signal' })]),
+        position('LONG', 2, 100, [leg(3, 100, { fraction: 0.6 }), leg(3, 100, { fraction: 0.6 })]),
+        position('LONG', 2, 100, [leg(3, 100, { fraction: 0 })]),
       ],
+      candles: candles(100, 100, 100),
+      from: H,
+    });
+
+    expect(report.anomalies.map((a) => a.message)).toEqual([
+      expect.stringContaining('exit #1 at 3600000 comes before 7200000'),
+      expect.stringContaining('exit #2 at 7200000 comes before 10800000'),
+      expect.stringContaining('unknown reason "liquidation"'),
+      expect.stringContaining('its exits add up to 1.2 of the position'),
+      expect.stringContaining('exit #1 fraction 0 is not a share'),
+    ]);
+    expect(report.trades).toEqual([]);
+  });
+
+  // Des positions en secondes face à des bougies en millisecondes ne se
+  // rencontreraient jamais : le dire plutôt que calculer à côté.
+  it('lists a fill that matches no candle, but still counts it', () => {
+    const report = buildReport({
+      positions: [position('LONG', 1, 100, [{ ...leg(2, 110), time: 2 * H + 1 }])],
       candles: candles(100, 110),
       from: H,
     });
 
-    expect(report.anomalies).toMatchObject([{ code: 'SIGNAL_WITHOUT_CANDLE', time: 2 * H + 1 }]);
+    expect(report.anomalies).toMatchObject([{ code: 'FILL_WITHOUT_CANDLE', time: 2 * H + 1 }]);
     expect(report.trades).toHaveLength(1);
   });
 
-  it('orders signals and candles itself', () => {
+  it('orders positions and candles itself', () => {
     const report = buildReport({
-      signals: [exit('LONG', 2, 110), enter('LONG', 1, 100)],
-      candles: candles(100, 110).reverse(),
+      events: [
+        enter('LONG', 3, 100),
+        exit('LONG', 4, 110),
+        enter('LONG', 1, 100),
+        exit('LONG', 2, 110),
+      ],
+      candles: candles(100, 110, 100, 110).reverse(),
       from: H,
     });
 
     expect(report.anomalies).toEqual([]);
-    expect(report.trades).toHaveLength(1);
-    expect(report.equity.map((p) => p.time)).toEqual([H, 2 * H]);
+    expect(report.trades.map((t) => t.entryTime)).toEqual([H, 3 * H]);
+    expect(report.equity.map((p) => p.time)).toEqual([H, 2 * H, 3 * H, 4 * H]);
+  });
+
+  // Ce que la simulation a rencontré passe tel quel, avant ce que le rapport y ajoute.
+  it('passes on the anomalies of the simulation, ahead of its own', () => {
+    const fromSimulation: BacktestAnomaly = {
+      code: 'PROTECTION_UNAVAILABLE',
+      time: 2 * H,
+      side: 'LONG',
+      message: 'The stop anchor has no value yet: the position stays naked on this candle.',
+    };
+    const report = buildReport({
+      positions: [position('LONG', 1, 100), position('LONG', 2, 100)],
+      candles: candles(100, 100),
+      from: H,
+      anomalies: [fromSimulation],
+    });
+
+    expect(report.anomalies.map((a) => a.code)).toEqual([
+      'PROTECTION_UNAVAILABLE',
+      'OVERLAPPING_POSITION',
+    ]);
   });
 });
 
@@ -711,7 +825,7 @@ describe('buildBacktestReport — intrabar drawdown', () => {
      * bien passé 10 % sous son sommet.
      */
     const report = buildReport({
-      signals: [enter('LONG', 1, 100), exit('LONG', 3, 100)],
+      events: [enter('LONG', 1, 100), exit('LONG', 3, 100)],
       candles: [bar(1, 100), bar(2, 100, 90), bar(3, 100)],
       from: H,
     });
@@ -729,7 +843,7 @@ describe('buildBacktestReport — intrabar drawdown', () => {
      * Compter ce 50 ferait lire un creux de 50 % qui n'a jamais eu lieu.
      */
     const report = buildReport({
-      signals: [enter('LONG', 1, 100)],
+      events: [enter('LONG', 1, 100)],
       candles: [bar(1, 100, 50), bar(2, 100)],
       from: H,
     });
@@ -741,7 +855,7 @@ describe('buildBacktestReport — intrabar drawdown', () => {
     // Symétrique du précédent : la position traverse la bougie entière et n'est
     // refermée qu'à sa clôture, donc son plus bas la concerne.
     const report = buildReport({
-      signals: [enter('LONG', 1, 100), exit('LONG', 2, 100)],
+      events: [enter('LONG', 1, 100), exit('LONG', 2, 100)],
       candles: [bar(1, 100), bar(2, 100, 90)],
       from: H,
     });
@@ -756,7 +870,7 @@ describe('buildBacktestReport — intrabar drawdown', () => {
      * Lire le plus bas lui prêterait un gain de 50 % là où il a perdu 20 %.
      */
     const report = buildReport({
-      signals: [enter('SHORT', 1, 100), exit('SHORT', 3, 100)],
+      events: [enter('SHORT', 1, 100), exit('SHORT', 3, 100)],
       candles: [bar(1, 100), bar(2, 100, 50, 120), bar(3, 100)],
       from: H,
     });
@@ -785,7 +899,7 @@ describe('buildBacktestReport — intrabar drawdown', () => {
      *   1,00 et le creux ne vaut plus que **5 %** — moins que les clôtures.
      */
     const report = buildReport({
-      signals: [enter('LONG', 1, 100)],
+      events: [enter('LONG', 1, 100)],
       candles: [bar(1, 100), bar(2, 110, 100), bar(3, 100, 95)],
       from: H,
     });
@@ -812,7 +926,7 @@ describe('buildBacktestReport — intrabar drawdown', () => {
      * Les clôtures, elles, ne voient aucune baisse : la courbe monte de 0 à +20.
      */
     const report = buildReport({
-      signals: [enter('LONG', 1, 100)],
+      events: [enter('LONG', 1, 100)],
       candles: [bar(1, 100), bar(2, 120, 90)],
       from: H,
     });
@@ -832,11 +946,11 @@ describe('buildBacktestReport — intrabar drawdown', () => {
      * n'est pas encore dû, et la courbe adverse passerait au-dessus de la
      * courbe de clôture — une courbe « au pire » plus haute que l'autre.
      */
-    const report = buildBacktestReport({
-      signals: [enter('LONG', 1, 100), exit('LONG', 2, 100)],
+    const report = buildReport({
+      events: [enter('LONG', 1, 100), exit('LONG', 2, 100)],
       candles: [bar(1, 100), bar(2, 100)],
       from: H,
-      feePerSide: 0.001,
+      taker: 0.001,
     });
 
     // Aller-retour à 0,1 % par côté sur un prix inchangé : le compte finit à
@@ -849,8 +963,8 @@ describe('buildBacktestReport — intrabar drawdown', () => {
     /**
      * Pas de chevauchement ici — un seul côté est exposé à la fois —, donc
      * additionner ne prétend pas que deux malheurs sont simultanés. C'est aussi
-     * pourquoi la question ne se pose jamais : le rapport refuse un total dès
-     * que les deux côtés se chevauchent.
+     * pourquoi la question ne se pose jamais : le rapport écarte une position
+     * ouverte par-dessus la précédente.
      *
      * Le long sort à 95 (−5 points, acquis) ; le short, ouvert à 95, voit 110
      * dans la dernière bougie : `(95 − 110) / 95 = −15,7894...` points. Le pire
@@ -859,7 +973,7 @@ describe('buildBacktestReport — intrabar drawdown', () => {
      * seul.
      */
     const report = buildReport({
-      signals: [
+      events: [
         enter('LONG', 1, 100),
         exit('LONG', 2, 95),
         enter('SHORT', 3, 95),
@@ -869,8 +983,8 @@ describe('buildBacktestReport — intrabar drawdown', () => {
       from: H,
     });
 
-    expect(report.total?.maxDrawdownIntrabar.depthPercent).toBeCloseTo(20.7894736842, 8);
-    expect(report.total?.maxDrawdownIntrabar.troughTime).toBe(4 * H);
+    expect(report.total.maxDrawdownIntrabar.depthPercent).toBeCloseTo(20.7894736842, 8);
+    expect(report.total.maxDrawdownIntrabar.troughTime).toBe(4 * H);
   });
 });
 
@@ -889,7 +1003,7 @@ describe('buildBacktestReport — buy and hold', () => {
     // Acheté à 100 à la première clôture, revendu à 110 : +10 points, et la
     // stratégie n'a rien à voir avec ce chiffre.
     const report = buildReport({
-      signals: [enter('SHORT', 1, 100), exit('SHORT', 2, 110)],
+      events: [enter('SHORT', 1, 100), exit('SHORT', 2, 110)],
       candles: candles(100, 110),
       from: H,
     });
@@ -906,7 +1020,7 @@ describe('buildBacktestReport — buy and hold', () => {
      * `0,30 / 1,20 = 25 %`. Et comme la courbe finit sur son creux, le recul
      * courant vaut le maximum.
      */
-    const report = buildReport({ signals: [], candles: candles(100, 120, 90), from: H });
+    const report = buildReport({ events: [], candles: candles(100, 120, 90), from: H });
 
     expect(report.hold?.maxDrawdown.depthPercent).toBeCloseTo(25, 10);
     expect(report.hold?.maxDrawdown.peakTime).toBe(2 * H);
@@ -917,13 +1031,13 @@ describe('buildBacktestReport — buy and hold', () => {
   it('spares the buying candle, whose low came before the purchase', () => {
     // L'achat se fait à la **clôture** de la première bougie : son plus bas à 50
     // appartient à un capital qui n'était pas encore exposé.
-    const report = buildReport({ signals: [], candles: [bar(1, 100, 50), bar(2, 100)], from: H });
+    const report = buildReport({ events: [], candles: [bar(1, 100, 50), bar(2, 100)], from: H });
 
     expect(report.hold?.maxDrawdownIntrabar.depthPercent).toBe(0);
   });
 
   it('reads the lows of every candle after it', () => {
-    const report = buildReport({ signals: [], candles: [bar(1, 100), bar(2, 100, 90)], from: H });
+    const report = buildReport({ events: [], candles: [bar(1, 100), bar(2, 100, 90)], from: H });
 
     expect(report.hold?.maxDrawdown.depthPercent).toBe(0);
     expect(report.hold?.maxDrawdownIntrabar.depthPercent).toBeCloseTo(10, 10);
@@ -940,11 +1054,11 @@ describe('buildBacktestReport — buy and hold', () => {
      * Prix plat, aller-retour à 0,1 % par côté : la stratégie finit à −0,2 %, le
      * hold à zéro pile.
      */
-    const report = buildBacktestReport({
-      signals: [enter('LONG', 1, 100), exit('LONG', 2, 100)],
+    const report = buildReport({
+      events: [enter('LONG', 1, 100), exit('LONG', 2, 100)],
       candles: candles(100, 100),
       from: H,
-      feePerSide: 0.001,
+      taker: 0.001,
     });
 
     expect(report.long.realizedNetPercent).toBeCloseTo(-0.2, 10);
@@ -952,7 +1066,7 @@ describe('buildBacktestReport — buy and hold', () => {
   });
 
   it('has nothing to buy on an empty window', () => {
-    expect(buildReport({ signals: [], candles: [], from: H }).hold).toBeNull();
+    expect(buildReport({ events: [], candles: [], from: H }).hold).toBeNull();
   });
 });
 
@@ -966,7 +1080,7 @@ describe('buildBacktestReport — exposure and payoff', () => {
      * lui est pas équivalente : elle est bien meilleure en risque.
      */
     const report = buildReport({
-      signals: [enter('LONG', 1, 100), exit('LONG', 3, 100)],
+      events: [enter('LONG', 1, 100), exit('LONG', 3, 100)],
       candles: candles(100, 100, 100, 100),
       from: H,
     });
@@ -976,9 +1090,9 @@ describe('buildBacktestReport — exposure and payoff', () => {
 
   it('counts an inherited position, which no other figure does', () => {
     // Elle n'entre dans aucun chiffre du rapport — mais elle occupe bien le
-    // compte, et c'est du temps exposé. Même règle que pour `overlap`.
+    // compte, et c'est du temps exposé.
     const report = buildReport({
-      signals: [enter('LONG', 1, 100), exit('LONG', 3, 100)],
+      events: [enter('LONG', 1, 100), exit('LONG', 3, 100)],
       candles: candles(100, 100, 100, 100),
       from: 2 * H,
     });
@@ -989,15 +1103,11 @@ describe('buildBacktestReport — exposure and payoff', () => {
     expect(report.exposurePercent).toBeCloseTo(100 / 3, 10);
   });
 
-  it('takes the union of both sides, never their sum', () => {
-    // Long et short ouverts sur les mêmes bougies : une somme donnerait 200 %.
+  // Du temps, pas une taille : une position au quart de l'allocation occupe la paire autant qu'une
+  // entière, et c'est ce que le champ promet.
+  it('counts time, not size', () => {
     const report = buildReport({
-      signals: [
-        enter('LONG', 1, 100),
-        enter('SHORT', 1, 100),
-        exit('LONG', 2, 100),
-        exit('SHORT', 2, 100),
-      ],
+      positions: [position('LONG', 1, 100, [leg(2, 100)], { size: 0.25 })],
       candles: candles(100, 100),
       from: H,
     });
@@ -1006,7 +1116,7 @@ describe('buildBacktestReport — exposure and payoff', () => {
   });
 
   it('is zero without a single position', () => {
-    expect(buildReport({ signals: [], candles: candles(100, 100), from: H }).exposurePercent).toBe(
+    expect(buildReport({ events: [], candles: candles(100, 100), from: H }).exposurePercent).toBe(
       0,
     );
   });
@@ -1018,7 +1128,7 @@ describe('buildBacktestReport — exposure and payoff', () => {
      * le rapport vaut 2.
      */
     const report = buildReport({
-      signals: [
+      events: [
         enter('LONG', 1, 100),
         exit('LONG', 2, 110),
         enter('LONG', 3, 100),
@@ -1035,7 +1145,7 @@ describe('buildBacktestReport — exposure and payoff', () => {
     // Sans trade perdant le rapport serait infini, et l'annoncer comme un
     // chiffre flatterait un échantillon trop court.
     const report = buildReport({
-      signals: [enter('LONG', 1, 100), exit('LONG', 2, 110)],
+      events: [enter('LONG', 1, 100), exit('LONG', 2, 110)],
       candles: candles(100, 110),
       from: H,
     });
@@ -1049,30 +1159,67 @@ describe('buildBacktestReport — exposure and payoff', () => {
  * ============================================================================
  * LES FRAIS
  *
- * Le reste du fichier tourne à `feePerSide: 0`, ce qui laisse brut et net
- * égaux. Ici le palier est explicite, parce qu'un palier nul ne prouve rien.
+ * Le reste du fichier tourne à frais nuls, ce qui laisse brut et net égaux. Ici
+ * le palier est explicite, parce qu'un palier nul ne prouve rien.
  *
  * Tous les chiffres attendus sont calculés à la main dans le commentaire qui
  * les précède, jamais recopiés de l'implémentation.
  * ============================================================================
  */
 describe('buildBacktestReport — fees', () => {
-  /** 0,1 par côté, soit 10 points par côté : lisible à l'œil. */
+  /** 0,1 % par côté : lisible à l'œil. */
   const FEE = 0.001;
 
-  const oneTrade = () => ({
-    signals: [enter('LONG', 1, 100), exit('LONG', 2, 110)],
+  const oneTrade = (fees: BacktestFees = { maker: 0, taker: FEE }) => ({
+    positions: positionsOf([enter('LONG', 1, 100), exit('LONG', 2, 110)]),
     candles: candles(100, 110),
     from: H,
-    feePerSide: FEE,
+    fees,
+    simulation: { blockedExits: 0 },
   });
 
-  it('charges both sides of a closed round trip', () => {
-    // Brut : (110 − 100) / 100 = +10 %. Net : 10 − 2 × 0,1 % = 9,8.
+  it('charges both sides of a closed round trip, the exit on its own price', () => {
+    /**
+     * Brut : (110 − 100) / 100 = +10 %. L'entrée paie 0,1 point ; la sortie se paie sur un
+     * notionnel de 110, soit `0,1 × 110 / 100 = 0,11` point. Net : 10 − 0,21 = 9,79.
+     *
+     * ⚠️ Jusqu'en 0.37.0, la sortie se payait sur le notionnel d'**entrée** (9,8 ici) : l'écart
+     * est petit, mais un frais se facture sur ce qui est échangé.
+     */
     const report = buildBacktestReport(oneTrade());
 
     expect(report.trades[0]!.grossReturnPercent).toBeCloseTo(10, 10);
-    expect(report.trades[0]!.netReturnPercent).toBeCloseTo(9.8, 10);
+    expect(report.trades[0]!.netReturnPercent).toBeCloseTo(9.79, 10);
+  });
+
+  it('charges a short its exit on the lower price it buys back at', () => {
+    // Short 100 → 80 : +20 bruts. Entrée 0,1 ; sortie `0,1 × 80 / 100 = 0,08`. Net : 19,82.
+    const report = buildBacktestReport({
+      ...oneTrade(),
+      positions: positionsOf([enter('SHORT', 1, 100), exit('SHORT', 2, 80)]),
+      candles: candles(100, 80),
+    });
+
+    expect(report.trades[0]!.netReturnPercent).toBeCloseTo(19.82, 10);
+  });
+
+  it('charges each fill the tier of its role', () => {
+    /**
+     * Un latent est posé en ALO : il remplit en **maker**. Son take-profit est un déclencheur au
+     * marché : **taker**. Maker 0,02 %, taker 0,1 % : entrée `0,02`, sortie `0,1 × 1,1 = 0,11`,
+     * net `10 − 0,13 = 9,87`.
+     */
+    const report = buildBacktestReport({
+      ...oneTrade({ maker: 0.0002, taker: FEE }),
+      positions: [
+        position('LONG', 1, 100, [leg(2, 110, { reason: 'take-profit' })], {
+          entryKind: 'latent',
+          entryRole: 'maker',
+        }),
+      ],
+    });
+
+    expect(report.trades[0]!.netReturnPercent).toBeCloseTo(9.87, 10);
   });
 
   it('charges only the entry of a position still open', () => {
@@ -1082,10 +1229,8 @@ describe('buildBacktestReport — fees', () => {
      * drawdown s'en trouverait creusé d'un frais qui n'a pas été payé.
      */
     const report = buildBacktestReport({
-      signals: [enter('LONG', 1, 100)],
-      candles: candles(100, 110),
-      from: H,
-      feePerSide: FEE,
+      ...oneTrade(),
+      positions: positionsOf([enter('LONG', 1, 100)]),
     });
 
     expect(report.openPositions[0]!.unrealizedGrossPercent).toBeCloseTo(10, 10);
@@ -1098,25 +1243,24 @@ describe('buildBacktestReport — fees', () => {
     const report = buildBacktestReport(oneTrade());
 
     expect(report.long.realizedGrossPercent).toBeCloseTo(10, 10);
-    expect(report.long.realizedNetPercent).toBeCloseTo(9.8, 10);
+    expect(report.long.realizedNetPercent).toBeCloseTo(9.79, 10);
   });
 
   it('counts a winner the fees turn into a loser as a loss', () => {
     /**
      * **Le point de tout le changement.** Un trade à +0,1 % brut est une perte
-     * à 0,1 % par côté : 0,1 − 0,2 = −0,1. Un taux de réussite brut aurait
-     * compté ce trade comme gagnant, et flatterait exactement les trades que
-     * les frais emportent.
+     * à 0,1 % par côté : `0,1 − 0,1 − 0,1001 = −0,1001`. Un taux de réussite brut
+     * aurait compté ce trade comme gagnant, et flatterait exactement les trades
+     * que les frais emportent.
      */
     const report = buildBacktestReport({
-      signals: [enter('LONG', 1, 100), exit('LONG', 2, 100.1)],
+      ...oneTrade(),
+      positions: positionsOf([enter('LONG', 1, 100), exit('LONG', 2, 100.1)]),
       candles: candles(100, 100.1),
-      from: H,
-      feePerSide: FEE,
     });
 
     expect(report.long.realizedGrossPercent).toBeCloseTo(0.1, 10);
-    expect(report.long.realizedNetPercent).toBeCloseTo(-0.1, 10);
+    expect(report.long.realizedNetPercent).toBeCloseTo(-0.1001, 10);
     expect(report.long.wins).toBe(0);
     expect(report.long.losses).toBe(1);
     expect(report.long.winRatePercent).toBe(0);
@@ -1137,17 +1281,11 @@ describe('buildBacktestReport — fees', () => {
      * fenêtre, et le frais d'entrée est ce qui l'en a fait descendre — donc une
      * part de la chute, pas un point de départ plus bas. La bonne valeur est
      * `0,101 / 1 = 10,1 %`.
-     *
-     * Et ce cas n'a rien d'exotique : **toute** position ouverte sur la
-     * première bougie de la fenêtre faisait plonger la courbe sous 1 avant
-     * qu'aucun point n'ait valu 1, et sous-estimait donc le drawdown du montant
-     * du frais d'entrée.
      */
     const report = buildBacktestReport({
-      signals: [enter('LONG', 1, 100)],
+      ...oneTrade(),
+      positions: positionsOf([enter('LONG', 1, 100)]),
       candles: candles(100, 90),
-      from: H,
-      feePerSide: FEE,
     });
 
     expect(report.equity.at(-1)!.long).toBeCloseTo(-10.1, 10);
@@ -1155,74 +1293,67 @@ describe('buildBacktestReport — fees', () => {
   });
 
   it('keeps the net figure on the curve after a trade closes', () => {
-    /**
-     * Révélé par mutation : mon test de drawdown n'utilisait qu'une position
-     * **ouverte**, si bien que la branche « trades refermés » de la courbe
-     * n'était jamais éprouvée avec un frais.
-     *
-     * Aller-retour 100 → 110, soit +10 bruts et 9,8 nets. Après la sortie, la
-     * courbe doit porter 9,8 : lire le brut y laisserait un gain que le compte
-     * n'a pas.
-     */
-    const report = buildBacktestReport({
-      signals: [enter('LONG', 1, 100), exit('LONG', 2, 110)],
-      candles: candles(100, 110, 110),
-      from: H,
-      feePerSide: FEE,
-    });
+    // Aller-retour 100 → 110 : 9,79 nets. Après la sortie, la courbe doit les
+    // porter : lire le brut y laisserait un gain que le compte n'a pas.
+    const report = buildBacktestReport({ ...oneTrade(), candles: candles(100, 110, 110) });
 
-    expect(report.equity.at(-1)!.long).toBeCloseTo(9.8, 10);
+    expect(report.equity.at(-1)!.long).toBeCloseTo(9.79, 10);
   });
 
   it('refuses a fee it cannot charge', () => {
     /**
-     * Un frais négatif gonflerait chaque rendement sans que rien ne le dise.
-     *
-     * ⚠️ Et non pas « parce qu'Hyperliquid n'en publie aucun » : la table
-     * « Maker rebates » en publie, jusqu'à −0,003 %. La vraie raison est dans
-     * le nom du test — ce simulateur remplit au marché, donc en taker, et un
-     * taker ne touche pas de rebate.
+     * Un frais négatif gonflerait chaque rendement sans que rien ne le dise. Les rebates maker
+     * existent bien chez Hyperliquid, mais aucun producteur ne sait les calculer
+     * (`perpFeePerSide` refuse cette branche) : les accepter créditerait une rémunération que
+     * personne n'a établie.
      */
-    for (const feePerSide of [-0.001, Number.NaN, Number.POSITIVE_INFINITY]) {
-      expect(() => buildBacktestReport({ ...oneTrade(), feePerSide })).toThrow(/feePerSide/);
+    for (const fees of [
+      { maker: -0.001, taker: FEE },
+      { maker: 0, taker: Number.NaN },
+      { maker: Number.POSITIVE_INFINITY, taker: FEE },
+      { taker: FEE } as unknown as BacktestFees,
+    ]) {
+      expect(() => buildBacktestReport(oneTrade(fees))).toThrow(/fees\.(maker|taker)/);
     }
   });
 
-  it('accepts a zero fee, which is what isolates their cost', () => {
-    expect(() => buildBacktestReport({ ...oneTrade(), feePerSide: 0 })).not.toThrow();
+  it('accepts zero fees, which is what isolates their cost', () => {
+    expect(() => buildBacktestReport(oneTrade(NO_FEES))).not.toThrow();
   });
 
-  it('echoes the tier it was given, so a reader can name it', () => {
+  it('echoes the tiers it was given, so a reader can name them', () => {
     /**
-     * Le mobile affiche ce rapport et ne peut pas deviner le palier : c'est une
-     * constante privée du bot. Sans cet écho il écrit « net des frais » sans
-     * pouvoir dire desquels, et nommer le palier depuis le paquet partagé en
-     * ferait une seconde source de vérité.
+     * Le mobile affiche ce rapport et ne peut pas deviner le palier : c'est le
+     * bot qui le choisit. Sans cet écho il écrit « net des frais » sans pouvoir
+     * dire desquels, et nommer le palier depuis le paquet partagé en ferait une
+     * seconde source de vérité.
      */
-    expect(buildBacktestReport(oneTrade()).feePerSide).toBe(FEE);
+    expect(buildBacktestReport(oneTrade({ maker: 0.0002, taker: FEE })).fees).toEqual({
+      maker: 0.0002,
+      taker: FEE,
+    });
   });
 
-  it('echoes the tier even when it changes nothing to report', () => {
+  it('echoes the tiers even when they change nothing to report', () => {
     /**
      * Un palier renvoyé depuis les trades serait indéfinissable sur une fenêtre
      * vide — et c'est précisément là que l'écran a besoin de le nommer, pour
      * dire sous quelle hypothèse le vide a été produit.
      */
     const empty = buildBacktestReport({
-      signals: [],
+      ...oneTrade({ maker: HYPERLIQUID_FEES.maker, taker: HYPERLIQUID_FEES.taker }),
+      positions: [],
       candles: [],
-      from: H,
-      feePerSide: HYPERLIQUID_FEES.maker,
     });
 
     expect(empty.trades).toHaveLength(0);
-    expect(empty.feePerSide).toBe(HYPERLIQUID_FEES.maker);
+    expect(empty.fees).toEqual({ maker: HYPERLIQUID_FEES.maker, taker: HYPERLIQUID_FEES.taker });
   });
 
-  it('echoes a zero tier as zero, never as a default', () => {
+  it('echoes zero tiers as zero, never as a default', () => {
     // `0` est un palier choisi — celui qui isole ce que les frais coûtent. Le
     // confondre avec « non renseigné » ferait afficher un palier inventé.
-    expect(buildBacktestReport({ ...oneTrade(), feePerSide: 0 }).feePerSide).toBe(0);
+    expect(buildBacktestReport(oneTrade(NO_FEES)).fees).toEqual({ maker: 0, taker: 0 });
   });
 
   it('carries the published Hyperliquid tiers for a caller with nothing better', () => {
@@ -1231,6 +1362,209 @@ describe('buildBacktestReport — fees', () => {
     expect(HYPERLIQUID_FEES.taker).toBe(0.00045);
     expect(HYPERLIQUID_FEES.maker).toBe(0.00015);
     expect(HYPERLIQUID_FEES.none).toBe(0);
+  });
+});
+
+/**
+ * ============================================================================
+ * CE QUE LE BLOC AJOUTE : TAILLES, SORTIES PARTIELLES, RAISONS, CONVENTION
+ *
+ * Depuis 0.38.0, une position peut n'engager qu'une part de l'allocation (un latent), sortir en
+ * plusieurs fois (un escalier de take-profits) et pour plusieurs raisons. Les chiffres attendus
+ * sont calculés à la main.
+ * ============================================================================
+ */
+describe('buildBacktestReport — sizes, partial exits and reasons', () => {
+  it('weighs the return by the share of the allocation engaged', () => {
+    // Un latent à 50 % de l'allocation, 100 → 110 : 10 % de la moitié, soit 5 points.
+    const report = buildReport({
+      positions: [
+        position('LONG', 1, 100, [leg(2, 110)], {
+          size: 0.5,
+          entryKind: 'latent',
+          entryRole: 'maker',
+        }),
+      ],
+      candles: candles(100, 110),
+      from: H,
+    });
+
+    expect(report.trades[0]).toMatchObject({
+      size: 0.5,
+      grossReturnPercent: 5,
+      netReturnPercent: 5,
+    });
+    expect(report.equity.at(-1)!.long).toBe(5);
+  });
+
+  it('adds the partial exits of a position, each on its own price', () => {
+    /**
+     * Long à 100 : la moitié sort sur take-profit à 110, l'autre sur stop à 95.
+     * Brut : `0,5 × 10 + 0,5 × (−5) = 2,5`. Le prix de sortie affiché est la moyenne pondérée,
+     * `(110 + 95) / 2 = 102,5`, et la sortie est la dernière.
+     *
+     * Avec 0,1 % taker : entrée 0,1 ; take-profit `0,5 × 0,1 × 1,10 = 0,055` ; stop
+     * `0,5 × 0,1 × 0,95 = 0,0475`. Net : `2,5 − 0,2025 = 2,2975`.
+     */
+    const report = buildReport({
+      positions: [
+        position('LONG', 1, 100, [
+          leg(2, 110, { fraction: 0.5, reason: 'take-profit' }),
+          leg(3, 95, { fraction: 0.5, reason: 'stop-loss' }),
+        ]),
+      ],
+      candles: candles(100, 110, 97),
+      from: H,
+      taker: 0.001,
+    });
+
+    expect(report.trades).toHaveLength(1);
+    expect(report.trades[0]).toMatchObject({ exitTime: 3 * H, exitPrice: 102.5 });
+    expect(report.trades[0]!.grossReturnPercent).toBeCloseTo(2.5, 10);
+    expect(report.trades[0]!.netReturnPercent).toBeCloseTo(2.2975, 10);
+    expect(report.long.exitsByReason).toEqual({ signal: 0, 'stop-loss': 1, 'take-profit': 1 });
+  });
+
+  it('books a partial exit on the curve when it happens, and marks the rest at the close', () => {
+    /**
+     * Frais nuls. À 2h, la moitié sort à 110 (+5 acquis) et l'autre moitié vaut `0,5 × 10 = 5` au
+     * close de 110 : 10. À 3h, l'autre moitié sort sur stop à 95 : `5 − 2,5 = 2,5`, quel que soit
+     * le close de 97 — une part sortie ne se valorise plus au marché.
+     */
+    const report = buildReport({
+      positions: [
+        position('LONG', 1, 100, [
+          leg(2, 110, { fraction: 0.5, reason: 'take-profit' }),
+          leg(3, 95, { fraction: 0.5, reason: 'stop-loss' }),
+        ]),
+      ],
+      candles: candles(100, 110, 97),
+      from: H,
+    });
+
+    expect(report.equity.map((p) => p.long)).toEqual([0, 10, 2.5]);
+  });
+
+  it('keeps a position with only a partial exit open, and values all of it', () => {
+    // La moitié sortie à 110, l'autre valorisée au dernier close de 120 : `5 + 10 = 15`.
+    const report = buildReport({
+      positions: [
+        position('LONG', 1, 100, [leg(2, 110, { fraction: 0.5, reason: 'take-profit' })]),
+      ],
+      candles: candles(100, 110, 120),
+      from: H,
+    });
+
+    expect(report.trades).toEqual([]);
+    expect(report.openPositions[0]).toMatchObject({ remaining: 0.5, unrealizedGrossPercent: 15 });
+    expect(report.long.unrealizedNetPercent).toBe(15);
+  });
+
+  it('marks a stop at its own price at its worst, and a signal exit at the low', () => {
+    /**
+     * Long à 100, puis une bougie qui descend à 80 et clôture à 90. Un stop rempli à 90 a tenu la
+     * position jusqu'à 90, jamais en dessous : le pire point est −10. Une sortie sur signal, elle,
+     * se fait à la clôture, après le plus bas : le compte est passé par −20.
+     */
+    const stopped = buildReport({
+      positions: [position('LONG', 1, 100, [leg(2, 90, { reason: 'stop-loss' })])],
+      candles: [bar(1, 100), bar(2, 90, 80)],
+      from: H,
+    });
+    const signalled = buildReport({
+      positions: [position('LONG', 1, 100, [leg(2, 90)])],
+      candles: [bar(1, 100), bar(2, 90, 80)],
+      from: H,
+    });
+
+    expect(stopped.long.maxDrawdownIntrabar.depthPercent).toBeCloseTo(10, 10);
+    expect(signalled.long.maxDrawdownIntrabar.depthPercent).toBeCloseTo(20, 10);
+  });
+
+  it('lets a latent live through the candle it filled in', () => {
+    /**
+     * Un latent d'achat est rempli quand le prix **descend** à travers sa limite : le plus bas de
+     * la bougie vient donc après le remplissage, et le compte y est passé. Une entrée sur signal,
+     * elle, se fait à la clôture et épargne cette bougie (voir « spares the entry candle »).
+     */
+    const report = buildReport({
+      positions: [position('LONG', 1, 100, [], { entryKind: 'latent', entryRole: 'maker' })],
+      candles: [bar(1, 100, 90), bar(2, 100)],
+      from: H,
+    });
+
+    expect(report.long.maxDrawdownIntrabar.depthPercent).toBeCloseTo(10, 10);
+  });
+
+  // Rempli pendant la bougie, refermé sur signal à sa clôture : un trade, mais ouvert à aucune clôture.
+  it('counts a latent closed on the candle it filled in as a trade held at no close', () => {
+    const report = buildReport({
+      positions: [
+        position('LONG', 1, 100, [leg(1, 100)], { entryKind: 'latent', entryRole: 'maker' }),
+      ],
+      candles: candles(100, 100),
+      from: H,
+    });
+
+    expect(report.trades).toHaveLength(1);
+    expect(report.exposurePercent).toBe(0);
+  });
+
+  it('counts the trades a latent opened and those the convention decided', () => {
+    const report = buildReport({
+      positions: [
+        position('LONG', 1, 100, [leg(2, 100)], {
+          entryKind: 'latent',
+          entryRole: 'maker',
+          entryDecidedByConvention: true,
+        }),
+        position('LONG', 3, 100, [leg(4, 100, { reason: 'stop-loss', decidedByConvention: true })]),
+        position('SHORT', 5, 100, [leg(6, 100)]),
+      ],
+      candles: candles(100, 100, 100, 100, 100, 100),
+      from: H,
+    });
+
+    expect(report.total).toMatchObject({ trades: 3, latentEntries: 1, decidedByConvention: 2 });
+    expect(report.trades.map((t) => t.decidedByConvention)).toEqual([true, true, false]);
+    expect(report.short).toMatchObject({ latentEntries: 0, decidedByConvention: 0 });
+  });
+
+  it('reports a carried position by its last exit and its average exit price', () => {
+    const report = buildReport({
+      positions: [
+        position('LONG', 1, 100, [
+          leg(2, 110, { fraction: 0.5, reason: 'take-profit' }),
+          leg(4, 90, { fraction: 0.5, reason: 'stop-loss' }),
+        ]),
+      ],
+      candles: candles(100, 110, 100, 90),
+      from: 3 * H,
+    });
+
+    expect(report.carriedIn).toEqual([
+      { side: 'LONG', entryTime: H, entryPrice: 100, exitTime: 4 * H, exitPrice: 100 },
+    ]);
+  });
+});
+
+describe('buildBacktestReport — what the simulation counted', () => {
+  // Une sortie retenue par `exitBehavior` ne laisse aucune trace dans les positions : seul ce
+  // compte dit qu'un trade refermé par son stop aurait pu l'être bien plus tôt par sa règle.
+  it('echoes the exits the exit behaviour held back', () => {
+    expect(
+      buildReport({ events: [], candles: candles(100), from: H, blockedExits: 3 }).simulation,
+    ).toEqual({
+      blockedExits: 3,
+    });
+  });
+
+  it('refuses a count that is not one', () => {
+    for (const blockedExits of [-1, 1.5, Number.NaN]) {
+      expect(() =>
+        buildReport({ events: [], candles: candles(100), from: H, blockedExits }),
+      ).toThrow(/blockedExits/);
+    }
   });
 });
 

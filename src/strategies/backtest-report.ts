@@ -1,47 +1,124 @@
 import type { AnalysisCandle } from '../analysis/analysis-candle.type.js';
-import { POSITION_SIDES, type PositionSide, type TimelineSignal } from './strategy-engine.type.js';
+import { POSITION_SIDES, type PositionSide } from './strategy-engine.type.js';
 
 /**
- * Rapport de backtest d'une stratégie, dérivé de sa timeline et des bougies sur
- * lesquelles elle a été calculée.
+ * Rapport de backtest d'une stratégie, mesuré sur les **positions simulées** et sur les bougies
+ * où elles l'ont été.
  *
- * Rendement de chaque trade à taille constante, en pourcentage du prix
- * d'entrée, **additionné** d'un trade à l'autre — ni levier, ni
- * réinvestissement. Aucun arrondi n'est appliqué : c'est à l'affichage
- * d'arrondir, jamais au calcul (une somme d'arrondis accumule une erreur que
- * rien ne signale).
+ * ⚠️ **Depuis la version 0.38.0, ce module ne simule plus rien** (2026-11-25). Il rejouait une
+ * timeline de signaux côté par côté, chaque côté indépendant de l'autre : une entrée LONG ne
+ * refermait pas un SHORT, et `total` devenait `null` quand les deux se chevauchaient. Le bot, lui,
+ * ne tient qu'une position par paire, se retourne sur un signal contraire et applique
+ * `exitBehavior` (`perp-decision.ts`) : le chiffre décrivait donc déjà autre chose que ce qui
+ * tourne, avant même les latents et les protections. La simulation du bloc entier — signaux,
+ * latents limite, protections — vit désormais dans le bot, seul à posséder le code qu'elle doit
+ * rejouer (`decidePerpAction`, `planProtections`). Voir
+ * `hyperliquid-mobile/docs/strategies/strategy-model.md`, « Le backtest du bloc ». Ce module
+ * mesure ce qu'elle rend, et refuse ce qu'il ne peut pas mesurer.
  *
- * **Les frais sont comptés depuis le 2026-10-09, et c'est une correction de
- * fond.** Ce rapport est ce que l'app affiche, et il rendait un brut qui se
- * lisait comme un résultat : mesuré, les frais valaient jusqu'à **27 points de
- * rendement sur 302 trades**. Chaque chiffre existe donc en deux versions,
- * `Gross` et `Net`, pour qu'on puisse lire ce qu'ils coûtent — et `feePerSide`
- * est **requis**, parce qu'un palier supposé est un coût inventé.
+ * Chaque rendement est un pourcentage de l'**allocation de la paire** (la part du capital que son
+ * `ratio` lui donne), à la taille `size` de la position : une entrée sur signal engage toute
+ * l'allocation, un latent sa part. Les rendements sont **additionnés** d'un trade à l'autre — ni
+ * levier, ni réinvestissement. Aucun arrondi n'est appliqué : c'est à l'affichage d'arrondir,
+ * jamais au calcul (une somme d'arrondis accumule une erreur que rien ne signale).
  *
- * ⚠️ Toujours hors du rapport : le **funding**, le slippage, et l'exécution
- * réelle. Le funding dépend de la durée de détention et d'un historique horaire
- * que ce module n'a pas ; les frais, eux, sont connus d'avance et exacts.
+ * **Les frais sont comptés depuis le 2026-10-09** : mesuré, ils valaient jusqu'à **27 points de
+ * rendement sur 302 trades**. Chaque chiffre existe donc en deux versions, `Gross` et `Net`. Depuis
+ * 0.38.0, chaque remplissage paie le palier de **son rôle** — maker pour un latent, posé en ALO ;
+ * taker pour une entrée ou une sortie au marché, et pour un stop ou un take-profit, qui sont des
+ * déclencheurs au marché —, et le frais d'une sortie se compte sur son **prix de sortie**, non plus
+ * sur celui de l'entrée.
  *
- * ⚠️ Le palier assumé est celui que l'appelant passe. Un remplissage de ce
- * rapport est un ordre au marché — il exécute à la clôture de la bougie du
- * signal et ne simule ni TP ni SL —, donc le **taker** est la lecture fidèle.
- *
- * Remplace `BacktestSummary`, qui couvrait toute la fenêtre calculée —
- * amorçage des indicateurs compris — et mélangeait long et short.
+ * ⚠️ Toujours hors du rapport : le **funding**, le **glissement** (un stop remplit à son prix, ce
+ * qui est optimiste précisément là où les stops se déclenchent en cascade), et l'exécution réelle.
  */
 
-export interface BacktestReportInput {
+export const BACKTEST_FILL_ROLES = ['maker', 'taker'] as const;
+/** Qui a apporté la liquidité au remplissage : c'est ce qui décide du palier payé. */
+export type BacktestFillRole = (typeof BACKTEST_FILL_ROLES)[number];
+
+export const BACKTEST_ENTRY_KINDS = ['signal', 'latent'] as const;
+/** Ce qui a ouvert la position : un signal (au marché, à la clôture) ou un ordre latent rempli. */
+export type BacktestEntryKind = (typeof BACKTEST_ENTRY_KINDS)[number];
+
+export const BACKTEST_EXIT_REASONS = ['signal', 'stop-loss', 'take-profit'] as const;
+export type BacktestExitReason = (typeof BACKTEST_EXIT_REASONS)[number];
+
+/**
+ * Les frais **par côté**, par rôle, en fraction (0,00045 pour 0,045 %).
+ *
+ * **Requis, et non optionnels avec un défaut.** Un défaut serait un palier supposé, donc un coût
+ * inventé — et le palier réel dépend du volume sur 14 jours et du staking HYPE de l'appelant.
+ * `HYPERLIQUID_FEES` donne les paliers publiés, `perpFeePerSide` les transforme pour un marché.
+ */
+export interface BacktestFees {
+  maker: number;
+  taker: number;
+}
+
+/** Une sortie, totale ou partielle, d'une position simulée. */
+export interface BacktestExitLeg {
+  /** Ouverture de la bougie où la sortie a eu lieu : l'identité d'une bougie, partout dans le rapport. */
+  time: number;
+  price: number;
   /**
-   * Frais **par côté**, en fraction (0,00045 pour 0,045 %). Un aller-retour en
-   * coûte deux ; une position encore ouverte n'en a payé qu'un.
-   *
-   * **Requis, et non optionnel avec un défaut.** Un défaut serait un palier
-   * supposé, donc un coût inventé — et le palier réel dépend du volume sur 14
-   * jours et du staking HYPE de l'appelant. `HYPERLIQUID_FEES` donne les
-   * paliers publiés pour qui n'en a pas de meilleur.
+   * Part de la position **d'origine** qui sort ici, dans ]0, 1]. Les parts d'une position
+   * refermée font 1 ; tant qu'elles font moins, la position est encore ouverte.
    */
-  feePerSide: number;
-  signals: readonly TimelineSignal[];
+  fraction: number;
+  reason: BacktestExitReason;
+  role: BacktestFillRole;
+  /**
+   * Tranchée par la **convention**, faute de connaître l'ordre des événements dans la bougie : un
+   * stop et un take-profit franchis dans la même bougie, et le stop passe d'abord (Freqtrade,
+   * `docs/backtesting.md`, « Assumptions made by backtesting »). Comptée à part dans le rapport,
+   * pour qu'aucune décision prise par défaut ne passe pour une mesure.
+   */
+  decidedByConvention: boolean;
+}
+
+/** Une position telle que la simulation l'a tenue : ce que ce module mesure. */
+export interface SimulatedPosition {
+  side: PositionSide;
+  /**
+   * Ouverture de la bougie de l'entrée. Une entrée sur signal se fait à sa **clôture** ; un latent
+   * est rempli **pendant** elle, et la position a donc vécu le reste de cette bougie.
+   */
+  entryTime: number;
+  entryPrice: number;
+  entryKind: BacktestEntryKind;
+  entryRole: BacktestFillRole;
+  /**
+   * Part de l'allocation de la paire engagée, dans ]0, 1] : 1 pour une entrée sur signal (le bot
+   * engage tout le `ratio`), `sizePercent / 100` pour un latent.
+   */
+  size: number;
+  /**
+   * Plusieurs latents franchis dans la bougie de l'entrée : un seul est rempli, celui que le prix
+   * atteint d'abord selon la convention, les autres étant annulés au passage suivant
+   * (`entry-orders-in-position.ts`, dans le bot).
+   */
+  entryDecidedByConvention: boolean;
+  /** Dans l'ordre du temps. Vide pour une position jamais refermée. */
+  exits: BacktestExitLeg[];
+}
+
+/** Ce que la simulation a compté et que les positions ne disent pas. */
+export interface BacktestSimulationNotes {
+  /**
+   * Positions dont un signal demandait la sortie et que `exitBehavior` a retenues (`EXIT_ON_PROFIT_ONLY`
+   * à perte, `NEVER`) — **une fois par position**, dans la fenêtre rapportée. Une sortie retenue est
+   * redemandée à chaque bougie tant que le signal la veut : compter les passages gonflerait le chiffre
+   * de la durée de la position. Une position qu'on croirait refermée par sa règle de sortie peut l'avoir
+   * été bien plus tard, par un stop : ce compte le dit.
+   */
+  blockedExits: number;
+}
+
+export interface BacktestReportInput {
+  fees: BacktestFees;
+  /** Les positions de la simulation, amorçage compris : seules celles ouvertes dès `from` sont des trades. */
+  positions: readonly SimulatedPosition[];
   /** Les bougies de calcul, amorçage compris. Seules celles dès `from` entrent dans le rapport. */
   candles: readonly AnalysisCandle[];
   /**
@@ -50,24 +127,40 @@ export interface BacktestReportInput {
    * avant et encore ouverte à `from` est signalée à part (`carriedIn`).
    */
   from: number;
+  simulation: BacktestSimulationNotes;
+  /**
+   * Ce que la simulation a rencontré d'anormal (`PROTECTION_UNAVAILABLE`, `LATENT_REFUSED`,
+   * `ANCHOR_FALLBACK`) : rendu tel quel, suivi de ce que le rapport y ajoute.
+   */
+  anomalies?: readonly BacktestAnomaly[];
 }
 
 export interface BacktestTrade {
   side: PositionSide;
   entryTime: number;
   entryPrice: number;
+  entryKind: BacktestEntryKind;
+  entryRole: BacktestFillRole;
+  /** Part de l'allocation engagée, dans ]0, 1]. */
+  size: number;
+  /** Les sorties, partielles comprises, dans l'ordre du temps ; leurs parts font 1. */
+  exits: BacktestExitLeg[];
+  /** La dernière sortie. */
   exitTime: number;
+  /** Prix moyen des sorties, pondéré par leurs parts : pour l'affichage, aucun chiffre n'en part. */
   exitPrice: number;
-  /** Positif = gain. Frais exclus. */
+  /** Positif = gain, en % de l'allocation. Frais exclus. */
   grossReturnPercent: number;
   /**
-   * Positif = gain, **frais des deux côtés déduits**.
+   * Positif = gain, en % de l'allocation, **frais de chaque remplissage déduits**.
    *
    * ⚠️ Renommé depuis `returnPercent` le 2026-10-09, et c'est délibéré :
    * garder le nom en changeant son sens aurait déplacé chaque chiffre de chaque
    * consommateur sans qu'un compilateur n'en dise rien.
    */
   netReturnPercent: number;
+  /** L'entrée ou une sortie a été tranchée par la convention (voir `BacktestExitLeg`). */
+  decidedByConvention: boolean;
 }
 
 /** Position ouverte dans la fenêtre et jamais refermée, valorisée à la dernière clôture. */
@@ -75,14 +168,20 @@ export interface BacktestOpenPosition {
   side: PositionSide;
   entryTime: number;
   entryPrice: number;
+  entryKind: BacktestEntryKind;
+  size: number;
+  /** Les sorties partielles déjà faites, un premier take-profit par exemple. */
+  exits: BacktestExitLeg[];
+  /** Part de la position d'origine encore tenue, dans ]0, 1]. */
+  remaining: number;
   /** `null` si aucune bougie de la fenêtre ne permet de la valoriser. */
   markTime: number | null;
   markPrice: number | null;
+  /** La position entière : ses sorties partielles, plus le reste à la dernière clôture. */
   unrealizedGrossPercent: number | null;
   /**
-   * Frais **d'un seul côté** déduits : l'entrée est payée, la sortie ne l'est
-   * pas encore. En compter deux surévaluerait le coût d'une position qu'on n'a
-   * pas refermée.
+   * Frais de l'entrée et des sorties partielles déduits ; la sortie du reste n'est pas encore
+   * payée. La compter surévaluerait le coût d'une position qu'on n'a pas refermée.
    */
   unrealizedNetPercent: number | null;
 }
@@ -96,7 +195,9 @@ export interface BacktestCarriedPosition {
   side: PositionSide;
   entryTime: number;
   entryPrice: number;
+  /** La dernière sortie, `null` tant qu'elle n'est pas refermée. */
   exitTime: number | null;
+  /** Prix moyen des sorties faites, `null` sans aucune sortie. */
   exitPrice: number | null;
 }
 
@@ -207,6 +308,15 @@ export interface BacktestHold {
 export interface BacktestStats {
   /** Trades refermés, ouverts dans la fenêtre. */
   trades: number;
+  /** Ceux de ces trades qu'un ordre latent a ouverts ; les autres l'ont été sur signal. */
+  latentEntries: number;
+  /**
+   * Les sorties de ces trades, par raison. Une sortie **partielle** compte : un trade refermé par
+   * un premier take-profit puis par son stop compte une fois dans chacune.
+   */
+  exitsByReason: Record<BacktestExitReason, number>;
+  /** Ceux de ces trades dont l'entrée ou une sortie a été tranchée par la convention. */
+  decidedByConvention: number;
   wins: number;
   losses: number;
   /** Trades à rendement exactement nul : ni gain ni perte. */
@@ -284,8 +394,11 @@ export interface BacktestEquityPoint {
   time: number;
   long: number;
   short: number;
-  /** `null` quand long et short se chevauchent dans la fenêtre — voir `BacktestReport.total`. */
-  total: number | null;
+  /**
+   * Toujours défini depuis 0.38.0 : une seule position à la fois, comme le bot. Il valait `null`
+   * quand le rejeu côté par côté faisait chevaucher un long et un short.
+   */
+  total: number;
   /**
    * L'achat-conservation au même instant, dans la **même unité** : un écran qui
    * trace les deux courbes n'a donc rien à convertir, ni à recalculer.
@@ -293,23 +406,40 @@ export interface BacktestEquityPoint {
   hold: number;
 }
 
-export interface BacktestOverlap {
-  /** Bougies de la fenêtre où une position longue et une courte sont ouvertes ensemble. */
-  candles: number;
-  firstTime: number | null;
-}
-
+/**
+ * Les trois premiers codes sont trouvés par le rapport dans les positions qu'il reçoit ; les trois
+ * derniers lui sont transmis par la simulation (`BacktestReportInput.anomalies`).
+ *
+ * - `INVALID_POSITION` : une position malformée, **écartée** ;
+ * - `OVERLAPPING_POSITION` : une position ouverte avant que la précédente soit refermée, **écartée**
+ *   (le bot n'en tient qu'une par paire : en additionner deux décrirait un résultat impossible) ;
+ * - `FILL_WITHOUT_CANDLE` : un remplissage daté hors des bougies, gardé mais signalé — positions et
+ *   bougies ne partagent peut-être pas la même unité de temps ;
+ * - `PROTECTION_UNAVAILABLE` : une protection que la simulation n'a pas pu calculer (une ancre
+ *   encore indéfinie, un contexte d'entrée manquant) : la position y est restée nue, comme elle le
+ *   serait en réel ;
+ * - `LATENT_REFUSED` : un latent qu'Hyperliquid refuserait à la pose (un ALO qui croiserait le
+ *   marché), donc jamais au carnet ;
+ * - `ANCHOR_FALLBACK` : une ancre d'expression sans valeur, remplacée par le prix d'entrée, comme le
+ *   bot le fait en réel (`resolveAnchorPrice`) — l'ordre a été posé, mais pas là où la stratégie
+ *   le demandait.
+ *
+ * ⚠️ Remplacés en 0.38.0 : `INVALID_SIGNAL`, `ENTER_WHILE_OPEN`, `EXIT_WITHOUT_ENTRY` et
+ * `SIGNAL_WITHOUT_CANDLE` décrivaient le rejeu d'une timeline, que ce module ne fait plus.
+ */
 export const BACKTEST_ANOMALY_CODES = [
-  'INVALID_SIGNAL',
-  'ENTER_WHILE_OPEN',
-  'EXIT_WITHOUT_ENTRY',
-  'SIGNAL_WITHOUT_CANDLE',
+  'INVALID_POSITION',
+  'OVERLAPPING_POSITION',
+  'FILL_WITHOUT_CANDLE',
+  'PROTECTION_UNAVAILABLE',
+  'LATENT_REFUSED',
+  'ANCHOR_FALLBACK',
 ] as const;
 export type BacktestAnomalyCode = (typeof BACKTEST_ANOMALY_CODES)[number];
 
 /**
- * Ce que la timeline contient d'incohérent. Le rapport ne corrige rien en
- * silence : un signal inexploitable est écarté **et** listé ici.
+ * Ce que les positions ou la simulation contiennent d'incohérent. Le rapport ne corrige rien en
+ * silence : une position inexploitable est écartée **et** listée ici.
  */
 export interface BacktestAnomaly {
   code: BacktestAnomalyCode;
@@ -323,62 +453,49 @@ export interface BacktestReport {
   /** Temps d'ouverture de la dernière bougie de la fenêtre ; `null` si la fenêtre est vide. */
   to: number | null;
   /**
-   * Le palier appliqué, **renvoyé tel qu'il a été reçu**.
+   * Les paliers appliqués, **renvoyés tels qu'ils ont été reçus**.
    *
    * Un rapport qui annonce des chiffres nets sans dire de quoi oblige son
-   * lecteur à le deviner — et le mobile ne peut pas : `feePerSide` est une
-   * constante privée du bot. S'il importait `HYPERLIQUID_FEES` pour nommer le
-   * palier, il en ferait une **seconde source de vérité**, qui divergerait en
-   * silence le jour où le bot passerait au palier réel de l'utilisateur
-   * (volume sur 14 jours, staking HYPE). Le rapport se décrit donc lui-même.
+   * lecteur à le deviner — et le mobile ne peut pas : le palier est choisi par
+   * le bot. S'il importait `HYPERLIQUID_FEES` pour le nommer, il en ferait une
+   * **seconde source de vérité**, qui divergerait en silence le jour où le bot
+   * passerait au palier réel de l'utilisateur (volume sur 14 jours, staking
+   * HYPE). Le rapport se décrit donc lui-même.
    *
    * ⚠️ C'est un écho, pas une mesure : il dit l'hypothèse sous laquelle les
    * chiffres ont été produits, pas ce qu'un remplissage aurait réellement
-   * coûté. Le funding et le slippage restent hors du rapport.
+   * coûté. Le funding et le glissement restent hors du rapport.
+   *
+   * Remplace `feePerSide` (0.38.0) : un latent remplit en maker, le reste en taker.
    */
-  feePerSide: number;
+  fees: BacktestFees;
+  simulation: BacktestSimulationNotes;
   long: BacktestStats;
   short: BacktestStats;
-  /**
-   * `null` quand long et short sont ouverts en même temps sur au moins une
-   * bougie. Le simulateur évalue les deux côtés indépendamment, mais le bot ne
-   * tient qu'une position par paire : additionner les deux décrirait un
-   * résultat qu'il ne peut pas obtenir.
-   */
-  total: BacktestStats | null;
+  /** Toujours défini depuis 0.38.0 : une seule position à la fois (voir `BacktestEquityPoint.total`). */
+  total: BacktestStats;
   /** `null` quand la fenêtre n'a aucune bougie : il n'y a alors rien à acheter. */
   hold: BacktestHold | null;
   /**
-   * Part des bougies de la fenêtre où **au moins une** position est ouverte,
-   * de 0 à 100.
-   *
-   * L'union et non la somme : les deux côtés s'évaluent indépendamment, donc
-   * additionner deux intervalles qui se chevauchent dépasserait 100 %.
+   * Part des bougies de la fenêtre où une position est ouverte à la clôture, de 0 à 100.
    *
    * Une stratégie à plat 70 % du temps qui égale l'achat-conservation ne lui est
    * pas équivalente — elle est bien meilleure en risque, et c'est invisible sans
    * ce chiffre.
    *
    * ⚠️ Les positions **héritées** comptent, alors qu'elles n'entrent dans aucun
-   * autre chiffre du rapport. Même raison que pour `overlap` : ce qui se mesure
-   * ici est du temps exposé, et une position ouverte avant la fenêtre occupe le
-   * compte exactement comme une autre.
+   * autre chiffre du rapport : ce qui se mesure ici est du temps exposé, et une
+   * position ouverte avant la fenêtre occupe le compte exactement comme une autre.
+   *
+   * ⚠️ Du temps, pas une taille : une position à 25 % de l'allocation compte comme une position
+   * entière.
    */
   exposurePercent: number;
   trades: BacktestTrade[];
   openPositions: BacktestOpenPosition[];
   carriedIn: BacktestCarriedPosition[];
   equity: BacktestEquityPoint[];
-  overlap: BacktestOverlap;
   anomalies: BacktestAnomaly[];
-}
-
-interface Position {
-  side: PositionSide;
-  entryTime: number;
-  entryPrice: number;
-  exitTime: number | null;
-  exitPrice: number | null;
 }
 
 /**
@@ -516,139 +633,153 @@ export function returnPercent(side: PositionSide, entryPrice: number, exitPrice:
   return (delta / entryPrice) * 100;
 }
 
+/**
+ * Mesure les positions d'une simulation.
+ *
+ * Rien n'est corrigé en silence : une position malformée, ou ouverte par-dessus la précédente, est
+ * écartée **et** listée dans `anomalies` ; un paramètre d'appel invalide lève une erreur, parce
+ * qu'il fausserait chaque chiffre à la fois.
+ */
 export function buildBacktestReport({
-  signals,
+  fees,
+  positions,
   candles,
   from,
-  feePerSide,
+  simulation,
+  anomalies: reported = [],
 }: BacktestReportInput): BacktestReport {
   if (!Number.isFinite(from)) {
     throw new Error(`buildBacktestReport: "from" must be a finite timestamp, got ${from}.`);
   }
-  if (!Number.isFinite(feePerSide) || feePerSide < 0) {
-    /**
-     * Un frais négatif gonflerait chaque rendement sans que rien ne le dise.
-     *
-     * ⚠️ La justification d'origine — « Hyperliquid n'en publie aucun » — était
-     * fausse, corrigée le 2026-10-11 : la page des frais publie une table
-     * « Maker rebates » qui va jusqu'à **−0,003 %** pour un gros apporteur de
-     * liquidité. Un frais par côté négatif existe donc bel et bien.
-     *
-     * Le refus tient quand même, pour une autre raison : ce rapport remplit
-     * **au marché**, à la clôture de la bougie du signal. C'est un fill taker
-     * des deux côtés, et un taker ne touche jamais de rebate. Accepter un frais
-     * négatif ici reviendrait à créditer une rémunération qu'aucun des ordres
-     * simulés n'a pu gagner. Le jour où le simulateur saura poser des limites,
-     * ce sera à rouvrir — pas avant.
-     */
+  /**
+   * Un frais négatif gonflerait chaque rendement sans que rien ne le dise.
+   *
+   * Hyperliquid publie bien des **rebates** maker, jusqu'à −0,003 % pour un gros apporteur de
+   * liquidité (page des frais, relevé le 2026-10-11), et depuis 0.38.0 le simulateur remplit des
+   * latents en maker : un frais maker négatif aurait donc un sens. Il reste refusé parce qu'aucun
+   * producteur ne sait le calculer — `perpFeePerSide` refuse la branche rebate de la formule
+   * publiée. L'accepter ici créditerait une rémunération que personne n'a établie.
+   */
+  for (const role of BACKTEST_FILL_ROLES) {
+    const rate = fees?.[role];
+    if (typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0) {
+      throw new Error(
+        `buildBacktestReport: "fees.${role}" must be a finite fraction of at least 0, got ${String(rate)}.`,
+      );
+    }
+  }
+  if (!Number.isInteger(simulation?.blockedExits) || simulation.blockedExits < 0) {
     throw new Error(
-      `buildBacktestReport: "feePerSide" must be a finite fraction of at least 0, got ${feePerSide}.`,
+      `buildBacktestReport: "simulation.blockedExits" must be a count, got ${String(simulation?.blockedExits)}.`,
     );
   }
 
-  /** Un aller-retour paie les deux côtés. */
-  const roundTripFee = feePerSide * 2 * 100;
-  /** Une position encore ouverte n'a payé que son entrée. */
-  const entryFee = feePerSide * 100;
-
-  const anomalies: BacktestAnomaly[] = [];
+  const anomalies: BacktestAnomaly[] = [...reported];
   const orderedCandles = [...candles].sort((a, b) => a.time - b.time);
   const candleTimes = new Set(orderedCandles.map((candle) => candle.time));
   const windowCandles = orderedCandles.filter((candle) => candle.time >= from);
   const lastCandle = windowCandles.at(-1) ?? null;
 
-  const positions = replayPositions(signals, candleTimes, anomalies);
+  const held = acceptPositions(positions, candleTimes, anomalies);
+  const inWindow = held.filter((p) => p.entryTime >= from);
 
-  const inWindow = positions.filter((p) => p.entryTime >= from);
-  const trades: BacktestTrade[] = inWindow
-    .filter((p): p is Position & { exitTime: number; exitPrice: number } => p.exitTime !== null)
-    .map((p) => ({
+  const trades: BacktestTrade[] = inWindow.filter(isClosed).map((p) => {
+    const closed = valueAfterExits(p, fees);
+    const exitFraction = sumFractions(p.exits);
+    return {
       side: p.side,
       entryTime: p.entryTime,
       entryPrice: p.entryPrice,
-      exitTime: p.exitTime,
-      exitPrice: p.exitPrice,
-      grossReturnPercent: returnPercent(p.side, p.entryPrice, p.exitPrice),
-      netReturnPercent: returnPercent(p.side, p.entryPrice, p.exitPrice) - roundTripFee,
-    }))
-    .sort((a, b) => a.entryTime - b.entryTime);
+      entryKind: p.entryKind,
+      entryRole: p.entryRole,
+      size: p.size,
+      exits: p.exits.map((leg) => ({ ...leg })),
+      exitTime: p.exits.at(-1)!.time,
+      exitPrice: p.exits.reduce((sum, leg) => sum + leg.fraction * leg.price, 0) / exitFraction,
+      grossReturnPercent: closed.gross,
+      netReturnPercent: closed.net,
+      decidedByConvention: isDecidedByConvention(p),
+    };
+  });
 
   const openPositions: BacktestOpenPosition[] = inWindow
-    .filter((p) => p.exitTime === null)
+    .filter((p) => !isClosed(p))
     .map((p) => {
       const markable = lastCandle !== null && lastCandle.time >= p.entryTime;
+      const value = markable ? valueAtClose(p, lastCandle, fees) : null;
       return {
         side: p.side,
         entryTime: p.entryTime,
         entryPrice: p.entryPrice,
+        entryKind: p.entryKind,
+        size: p.size,
+        exits: p.exits.map((leg) => ({ ...leg })),
+        remaining: remainingFraction(p.exits),
         markTime: markable ? lastCandle.time : null,
         markPrice: markable ? lastCandle.close : null,
-        unrealizedGrossPercent: markable
-          ? returnPercent(p.side, p.entryPrice, lastCandle.close)
-          : null,
-        unrealizedNetPercent: markable
-          ? returnPercent(p.side, p.entryPrice, lastCandle.close) - entryFee
-          : null,
+        unrealizedGrossPercent: value?.gross ?? null,
+        unrealizedNetPercent: value?.net ?? null,
       };
     });
 
-  const carriedIn: BacktestCarriedPosition[] = positions
-    .filter((p) => p.entryTime < from && (p.exitTime === null || p.exitTime >= from))
-    .map((p) => ({ ...p }));
-
-  const overlap = measureOverlap(positions, windowCandles);
-  const overlapping = overlap.candles > 0;
+  const carriedIn: BacktestCarriedPosition[] = held
+    .filter((p) => p.entryTime < from && (!isClosed(p) || p.exits.at(-1)!.time >= from))
+    .map((p) => ({
+      side: p.side,
+      entryTime: p.entryTime,
+      entryPrice: p.entryPrice,
+      exitTime: isClosed(p) ? p.exits.at(-1)!.time : null,
+      exitPrice:
+        p.exits.length === 0
+          ? null
+          : p.exits.reduce((sum, leg) => sum + leg.fraction * leg.price, 0) / sumFractions(p.exits),
+    }));
 
   const holdPoints = holdEquityPoints(windowCandles.map((candle) => candle.close));
 
+  const sideValue = (
+    side: PositionSide,
+    candle: AnalysisCandle,
+    valueOf: (p: SimulatedPosition, candle: AnalysisCandle) => number,
+  ) =>
+    inWindow
+      .filter((p) => p.side === side && p.entryTime <= candle.time)
+      .reduce((sum, p) => sum + valueOf(p, candle), 0);
+
   const equity: BacktestEquityPoint[] = windowCandles.map((candle, index) => {
-    const long = equityAt('LONG', candle, trades, inWindow, entryFee);
-    const short = equityAt('SHORT', candle, trades, inWindow, entryFee);
-    return {
-      time: candle.time,
-      long,
-      short,
-      total: overlapping ? null : long + short,
-      hold: holdPoints[index]!,
-    };
+    const long = sideValue('LONG', candle, (p, c) => valueAtClose(p, c, fees).net);
+    const short = sideValue('SHORT', candle, (p, c) => valueAtClose(p, c, fees).net);
+    return { time: candle.time, long, short, total: long + short, hold: holdPoints[index]! };
   });
 
   /**
-   * La même courbe, mais au **pire instant** de chaque bougie : le plus bas pour
-   * un long, le plus haut pour un short. C'est elle qui porte le drawdown
-   * intra-bougie, celui que TradingView publie à côté du close-to-close.
+   * La même courbe, mais au **pire instant** de chaque bougie (voir `adverseValueDuring`). C'est
+   * elle qui porte le drawdown intra-bougie, celui que TradingView publie à côté du close-to-close.
    *
-   * `Math.min` avec la courbe de clôture parce que la bougie de **sortie** y
-   * échappe autrement : la valeur adverse y compte la position encore ouverte,
-   * donc sans son frais de sortie, et pourrait dépasser la clôture d'un cheveu.
-   * Une courbe « au pire » qui passerait au-dessus de l'autre ne serait plus le
-   * pire de rien.
+   * `Math.min` avec la courbe de clôture parce que la bougie d'une **sortie** y échappe autrement :
+   * la valeur adverse y compte la part sortante sans son frais de sortie, et pourrait dépasser la
+   * clôture d'un cheveu. Une courbe « au pire » qui passerait au-dessus de l'autre ne serait plus
+   * le pire de rien.
    */
   const adverse: BacktestEquityPoint[] = windowCandles.map((candle, index) => {
     const closed = equity[index]!;
-    const long = Math.min(closed.long, adverseEquityAt('LONG', candle, trades, inWindow, entryFee));
+    const long = Math.min(
+      closed.long,
+      sideValue('LONG', candle, (p, c) => adverseValueDuring(p, c, fees)),
+    );
     const short = Math.min(
       closed.short,
-      adverseEquityAt('SHORT', candle, trades, inWindow, entryFee),
+      sideValue('SHORT', candle, (p, c) => adverseValueDuring(p, c, fees)),
     );
-    return {
-      time: candle.time,
-      long,
-      short,
-      total: overlapping ? null : long + short,
-      hold: holdPoints[index]!,
-    };
+    return { time: candle.time, long, short, total: long + short, hold: holdPoints[index]! };
   });
 
   const statsFor = (side: PositionSide | null): BacktestStats => {
     const sideTrades = trades.filter((t) => side === null || t.side === side);
     const sideOpen = openPositions.filter((p) => side === null || p.side === side);
     const valueOf = (point: BacktestEquityPoint) =>
-      side === 'LONG' ? point.long : side === 'SHORT' ? point.short : (point.total ?? 0);
-    const curve = equity.map((point) => ({
-      time: point.time,
-      value: valueOf(point),
-    }));
+      side === 'LONG' ? point.long : side === 'SHORT' ? point.short : point.total;
+    const curve = equity.map((point) => ({ time: point.time, value: valueOf(point) }));
     // Les deux courbes appariées bougie par bougie : `adverseDrawdown` lit le
     // sommet à la clôture et le creux au pire instant, et deux tableaux séparés
     // finiraient par se désaligner.
@@ -663,214 +794,282 @@ export function buildBacktestReport({
   return {
     from,
     to: lastCandle?.time ?? null,
-    feePerSide,
+    fees: { maker: fees.maker, taker: fees.taker },
+    simulation: { blockedExits: simulation.blockedExits },
     long: statsFor('LONG'),
     short: statsFor('SHORT'),
-    total: overlapping ? null : statsFor(null),
+    total: statsFor(null),
     hold: holdOf(windowCandles, holdPoints),
-    exposurePercent: exposureOf(positions, windowCandles),
+    exposurePercent: exposureOf(held, windowCandles),
     trades,
     openPositions,
     carriedIn,
     equity,
-    overlap,
     anomalies,
   };
 }
 
 /**
- * Rejoue la timeline côté par côté. Les deux côtés sont indépendants, comme dans
- * le moteur : une entrée LONG ne referme pas un SHORT.
+ * Une position dont les parts sorties font 1 est refermée. La tolérance absorbe les sommes en
+ * flottant (trois tiers ne font pas toujours 1 à l'ulp près), pas une sortie manquante : un écart
+ * de 1e-9 sur la taille d'une position n'est pas un ordre qu'un exchange accepte.
  */
-function replayPositions(
-  signals: readonly TimelineSignal[],
-  candleTimes: ReadonlySet<number>,
-  anomalies: BacktestAnomaly[],
-): Position[] {
-  const positions: Position[] = [];
-  const open = new Map<PositionSide, Position>();
-  // Tri stable : deux signaux au même instant gardent l'ordre du moteur.
-  const ordered = [...signals].sort((a, b) => a.time - b.time);
+const WHOLE_TOLERANCE = 1e-9;
 
-  for (const signal of ordered) {
-    const invalid = invalidReason(signal);
-    if (invalid) {
-      anomalies.push({
-        code: 'INVALID_SIGNAL',
-        time: Number.isFinite(signal.time) ? signal.time : null,
-        side: isSide(signal.side) ? signal.side : null,
-        message: `Signal ignored: ${invalid}.`,
-      });
-      continue;
-    }
+function sumFractions(exits: readonly BacktestExitLeg[]): number {
+  return exits.reduce((sum, leg) => sum + leg.fraction, 0);
+}
 
-    if (!candleTimes.has(signal.time)) {
-      anomalies.push({
-        code: 'SIGNAL_WITHOUT_CANDLE',
-        time: signal.time,
-        side: signal.side,
-        message: `${signal.side} ${signal.signal} at ${signal.time} matches no candle: signals and candles may not share a time unit.`,
-      });
-    }
+function isClosed(p: SimulatedPosition): boolean {
+  return sumFractions(p.exits) >= 1 - WHOLE_TOLERANCE;
+}
 
-    const current = open.get(signal.side);
+/** Ce qui reste tenu, jamais négatif : un reste de −1e-17 n'est pas une position à l'envers. */
+function remainingFraction(exits: readonly BacktestExitLeg[]): number {
+  return Math.max(0, 1 - sumFractions(exits));
+}
 
-    if (signal.signal === 'ENTER') {
-      if (current) {
-        anomalies.push({
-          code: 'ENTER_WHILE_OPEN',
-          time: signal.time,
-          side: signal.side,
-          message: `${signal.side} ENTER ignored: a ${signal.side} position opened at ${current.entryTime} is still open.`,
-        });
-        continue;
-      }
-      const position: Position = {
-        side: signal.side,
-        entryTime: signal.time,
-        entryPrice: signal.price,
-        exitTime: null,
-        exitPrice: null,
-      };
-      open.set(signal.side, position);
-      positions.push(position);
-      continue;
-    }
+function isDecidedByConvention(p: SimulatedPosition): boolean {
+  return p.entryDecidedByConvention || p.exits.some((leg) => leg.decidedByConvention);
+}
 
-    if (!current) {
-      anomalies.push({
-        code: 'EXIT_WITHOUT_ENTRY',
-        time: signal.time,
-        side: signal.side,
-        message: `${signal.side} EXIT ignored: no ${signal.side} position is open.`,
-      });
-      continue;
-    }
-    current.exitTime = signal.time;
-    current.exitPrice = signal.price;
-    open.delete(signal.side);
+/** Le frais d'un remplissage, en % du notionnel **d'entrée** : une sortie se paie sur son propre prix. */
+function feePercent(
+  p: SimulatedPosition,
+  role: BacktestFillRole,
+  price: number,
+  fees: BacktestFees,
+): number {
+  return fees[role] * (price / p.entryPrice) * 100;
+}
+
+interface PositionValue {
+  gross: number;
+  net: number;
+}
+
+/**
+ * La valeur d'une position à la clôture d'une bougie, en % de l'allocation : ses sorties faites
+ * jusque-là, plus le reste au close. L'entrée est payée, comme chaque sortie faite ; la sortie du
+ * reste ne l'est pas encore.
+ */
+function valueAtClose(
+  p: SimulatedPosition,
+  candle: AnalysisCandle,
+  fees: BacktestFees,
+): PositionValue {
+  const done = p.exits.filter((leg) => leg.time <= candle.time);
+  const remaining = remainingFraction(done);
+
+  const gross =
+    done.reduce(
+      (sum, leg) => sum + leg.fraction * returnPercent(p.side, p.entryPrice, leg.price),
+      0,
+    ) +
+    remaining * returnPercent(p.side, p.entryPrice, candle.close);
+  const paid =
+    feePercent(p, p.entryRole, p.entryPrice, fees) +
+    done.reduce((sum, leg) => sum + leg.fraction * feePercent(p, leg.role, leg.price, fees), 0);
+
+  return { gross: p.size * gross, net: p.size * (gross - paid) };
+}
+
+/** La valeur d'une position refermée, toutes ses sorties faites. */
+function valueAfterExits(p: SimulatedPosition, fees: BacktestFees): PositionValue {
+  const gross = p.exits.reduce(
+    (sum, leg) => sum + leg.fraction * returnPercent(p.side, p.entryPrice, leg.price),
+    0,
+  );
+  const paid =
+    feePercent(p, p.entryRole, p.entryPrice, fees) +
+    p.exits.reduce((sum, leg) => sum + leg.fraction * feePercent(p, leg.role, leg.price, fees), 0);
+  return { gross: p.size * gross, net: p.size * (gross - paid) };
+}
+
+/**
+ * La valeur nette d'une position au **pire instant** d'une bougie : le plus bas pour un long, le
+ * plus haut pour un short.
+ *
+ * - Une position entrée **sur signal** à cette bougie n'en a rien vécu : elle s'ouvre à sa clôture.
+ *   Sa valeur est celle de la clôture. Un **latent** rempli pendant la bougie, lui, a vécu son
+ *   extrême — c'est en le franchissant qu'il a été rempli.
+ * - Ce qui sort **avant** la bougie est réalisé, frais payés.
+ * - Ce qui sort **pendant** la bougie a été tenu jusqu'à sa sortie : un stop ne descend pas sous
+ *   son propre prix tant qu'il tient la part, donc il compte à son prix ; un take-profit ou une
+ *   sortie sur signal comptent à l'extrême, le plus bas venant d'abord (la convention qui tranche
+ *   aussi le stop contre le take-profit).
+ * - Le reste compte à l'extrême. Les frais des sorties de la bougie ne sont pas encore dus.
+ *
+ * ⚠️ C'est une borne, pas la vérité : l'OHLC ne dit pas l'ordre des événements, et ce calcul
+ * suppose le plus défavorable qui reste compatible avec ce que la simulation a décidé.
+ */
+function adverseValueDuring(
+  p: SimulatedPosition,
+  candle: AnalysisCandle,
+  fees: BacktestFees,
+): number {
+  if (p.entryTime === candle.time && p.entryKind === 'signal') {
+    return valueAtClose(p, candle, fees).net;
   }
 
-  return positions;
+  const extreme = p.side === 'LONG' ? candle.low : candle.high;
+  const before = p.exits.filter((leg) => leg.time < candle.time);
+  const during = p.exits.filter((leg) => leg.time === candle.time);
+  const heldAfter = remainingFraction([...before, ...during]);
+
+  const gross =
+    before.reduce(
+      (sum, leg) => sum + leg.fraction * returnPercent(p.side, p.entryPrice, leg.price),
+      0,
+    ) +
+    during.reduce(
+      (sum, leg) =>
+        sum +
+        leg.fraction *
+          returnPercent(p.side, p.entryPrice, leg.reason === 'stop-loss' ? leg.price : extreme),
+      0,
+    ) +
+    heldAfter * returnPercent(p.side, p.entryPrice, extreme);
+  const paid =
+    feePercent(p, p.entryRole, p.entryPrice, fees) +
+    before.reduce((sum, leg) => sum + leg.fraction * feePercent(p, leg.role, leg.price, fees), 0);
+
+  return p.size * (gross - paid);
+}
+
+/**
+ * Tient une position ouverte à la clôture d'une bougie : entrée au plus tard à cette bougie, et
+ * pas encore entièrement sortie. Une position entrée et sortie à la même bougie (un latent rempli
+ * puis refermé sur signal à la clôture) n'est donc ouverte à aucune clôture.
+ */
+function isOpenAt(p: SimulatedPosition, time: number): boolean {
+  if (p.entryTime > time) return false;
+  return remainingFraction(p.exits.filter((leg) => leg.time <= time)) > WHOLE_TOLERANCE;
+}
+
+/**
+ * Les positions que le rapport peut mesurer, dans l'ordre de leurs entrées. Une position
+ * malformée, ou ouverte avant que la précédente soit refermée, est écartée et listée.
+ */
+function acceptPositions(
+  positions: readonly SimulatedPosition[],
+  candleTimes: ReadonlySet<number>,
+  anomalies: BacktestAnomaly[],
+): SimulatedPosition[] {
+  // Tri stable : deux positions au même instant gardent l'ordre de la simulation.
+  const ordered = [...positions].sort((a, b) => a.entryTime - b.entryTime);
+  const accepted: SimulatedPosition[] = [];
+  let busyUntil = -Infinity;
+
+  for (const p of ordered) {
+    const invalid = invalidPositionReason(p);
+    if (invalid) {
+      anomalies.push({
+        code: 'INVALID_POSITION',
+        time: Number.isFinite(p?.entryTime) ? p.entryTime : null,
+        side: isSide(p?.side) ? p.side : null,
+        message: `Position ignored: ${invalid}.`,
+      });
+      continue;
+    }
+
+    // Un retournement sort et entre à la même clôture : `<`, et non `<=`.
+    if (p.entryTime < busyUntil) {
+      anomalies.push({
+        code: 'OVERLAPPING_POSITION',
+        time: p.entryTime,
+        side: p.side,
+        message:
+          `${p.side} position opened at ${p.entryTime} ignored: the previous position is still open ` +
+          `until ${busyUntil === Infinity ? 'the end' : busyUntil}, and the bot holds one position per pair.`,
+      });
+      continue;
+    }
+
+    for (const time of [p.entryTime, ...p.exits.map((leg) => leg.time)]) {
+      if (!candleTimes.has(time)) {
+        anomalies.push({
+          code: 'FILL_WITHOUT_CANDLE',
+          time,
+          side: p.side,
+          message: `${p.side} fill at ${time} matches no candle: positions and candles may not share a time unit.`,
+        });
+      }
+    }
+
+    accepted.push(p);
+    busyUntil = isClosed(p) ? p.exits.at(-1)!.time : Infinity;
+  }
+
+  return accepted;
 }
 
 function isSide(value: unknown): value is PositionSide {
   return (POSITION_SIDES as readonly unknown[]).includes(value);
 }
 
-/** La donnée vient d'une réponse réseau : le type ne garantit rien à l'exécution. */
-function invalidReason(signal: TimelineSignal): string | null {
-  if (!Number.isFinite(signal.time)) return `time ${String(signal.time)} is not a number`;
-  if (signal.signal !== 'ENTER' && signal.signal !== 'EXIT') {
-    return `unknown signal "${String(signal.signal)}"`;
+function isOneOf<T extends string>(values: readonly T[], value: unknown): value is T {
+  return (values as readonly unknown[]).includes(value);
+}
+
+function isPositive(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function isShare(value: unknown): value is number {
+  return isPositive(value) && value <= 1;
+}
+
+/**
+ * Pourquoi une position ne peut pas être mesurée, ou `null`.
+ *
+ * Les données viennent d'une simulation du bot, mais le rapport voyage : chaque champ est relu
+ * comme non typé, et rien n'est réparé.
+ */
+function invalidPositionReason(p: SimulatedPosition): string | null {
+  if (!p || typeof p !== 'object') return 'not an object';
+  if (!isSide(p.side)) return `unknown side "${String(p.side)}"`;
+  if (!Number.isFinite(p.entryTime)) return `entry time ${String(p.entryTime)} is not a number`;
+  if (!isPositive(p.entryPrice)) {
+    return `entry price ${String(p.entryPrice)} is not a positive number`;
   }
-  if (!isSide(signal.side)) return `unknown side "${String(signal.side)}"`;
-  if (!Number.isFinite(signal.price) || signal.price <= 0) {
-    return `price ${String(signal.price)} is not a positive number`;
+  if (!isOneOf(BACKTEST_ENTRY_KINDS, p.entryKind)) {
+    return `unknown entry kind "${String(p.entryKind)}"`;
   }
-  return null;
-}
+  if (!isOneOf(BACKTEST_FILL_ROLES, p.entryRole)) {
+    return `unknown entry role "${String(p.entryRole)}"`;
+  }
+  if (!isShare(p.size)) return `size ${String(p.size)} is not a share of the allocation in ]0, 1]`;
+  if (typeof p.entryDecidedByConvention !== 'boolean') {
+    return 'entryDecidedByConvention is not a boolean';
+  }
+  if (!Array.isArray(p.exits)) return 'exits is not a list';
 
-/** Une position est ouverte à la clôture d'une bougie si elle y est entrée et n'en est pas sortie. */
-function isOpenAt(position: Position, time: number): boolean {
-  return position.entryTime <= time && (position.exitTime === null || position.exitTime > time);
-}
-
-/**
- * Ouverte **pendant** la bougie, et non à sa clôture — deux bornes différentes
- * de `isOpenAt`, et c'est tout l'intérêt.
- *
- * La bougie d'entrée est exclue : la position s'ouvre à sa clôture (le
- * simulateur remplit au close du signal), elle n'a donc pas vécu le plus bas qui
- * l'a précédée. La bougie de sortie est incluse : la position l'a traversée en
- * entier, et n'est refermée qu'à sa clôture.
- */
-function isLiveDuring(position: Position, time: number): boolean {
-  return position.entryTime < time && (position.exitTime === null || position.exitTime >= time);
-}
-
-/**
- * L'équité d'un côté au **pire instant** d'une bougie : le plus bas pour un
- * long, le plus haut pour un short.
- *
- * Aucune hypothèse d'ordre à l'intérieur de la bougie n'est nécessaire, parce
- * qu'un seul extrême est lu — c'est ce qui sépare ce calcul de la simulation
- * d'un stop, qui exige de savoir si le plus bas est venu avant le plus haut, ce
- * qu'une bougie OHLC ne dit pas (voir docs/, « ce que le backtest ne dit pas »).
- *
- * Le réalisé s'arrête **avant** cette bougie : un trade qui s'y referme y est
- * encore une position vivante, comptée à son extrême. Et une position vivante
- * n'a payé que son entrée — le frais de sortie n'est pas encore dû à l'instant
- * où la courbe touche son pire point.
- */
-function adverseEquityAt(
-  side: PositionSide,
-  candle: AnalysisCandle,
-  trades: readonly BacktestTrade[],
-  inWindow: readonly Position[],
-  entryFee: number,
-): number {
-  const realized = trades
-    .filter((t) => t.side === side && t.exitTime < candle.time)
-    .reduce((sum, t) => sum + t.netReturnPercent, 0);
-
-  const extreme = side === 'LONG' ? candle.low : candle.high;
-  const live = inWindow
-    .filter((p) => p.side === side && isLiveDuring(p, candle.time))
-    .reduce((sum, p) => sum + returnPercent(side, p.entryPrice, extreme) - entryFee, 0);
-
-  return realized + live;
-}
-
-/**
- * Chevauchement mesuré sur **toutes** les positions, héritées comprises : une
- * position ouverte avant la fenêtre n'entre pas dans les chiffres, mais elle
- * occupe bien le côté que le bot ne pourrait pas tenir en même temps que l'autre.
- */
-function measureOverlap(
-  positions: readonly Position[],
-  windowCandles: readonly AnalysisCandle[],
-): BacktestOverlap {
-  let count = 0;
-  let firstTime: number | null = null;
-
-  for (const candle of windowCandles) {
-    const longOpen = positions.some((p) => p.side === 'LONG' && isOpenAt(p, candle.time));
-    const shortOpen = positions.some((p) => p.side === 'SHORT' && isOpenAt(p, candle.time));
-    if (longOpen && shortOpen) {
-      count++;
-      firstTime ??= candle.time;
+  let previous = p.entryTime;
+  for (const [index, leg] of p.exits.entries()) {
+    const at = `exit #${index + 1}`;
+    if (!leg || typeof leg !== 'object') return `${at} is not an object`;
+    if (!Number.isFinite(leg.time)) return `${at} time ${String(leg.time)} is not a number`;
+    if (leg.time < previous) return `${at} at ${leg.time} comes before ${previous}`;
+    if (!isPositive(leg.price)) return `${at} price ${String(leg.price)} is not a positive number`;
+    if (!isShare(leg.fraction)) {
+      return `${at} fraction ${String(leg.fraction)} is not a share of the position in ]0, 1]`;
     }
+    if (!isOneOf(BACKTEST_EXIT_REASONS, leg.reason)) {
+      return `${at} has an unknown reason "${String(leg.reason)}"`;
+    }
+    if (!isOneOf(BACKTEST_FILL_ROLES, leg.role)) {
+      return `${at} has an unknown role "${String(leg.role)}"`;
+    }
+    if (typeof leg.decidedByConvention !== 'boolean') {
+      return `${at} decidedByConvention is not a boolean`;
+    }
+    previous = leg.time;
   }
 
-  return { candles: count, firstTime };
-}
-
-/** Réalisé jusqu'à cette bougie comprise, plus le latent des positions encore ouvertes à sa clôture. */
-/**
- * Équité **nette** d'un côté, à la clôture d'une bougie.
- *
- * Nette, parce que c'est cette courbe qui porte le drawdown : un drawdown brut
- * décrirait un creux que le compte n'a pas traversé. Les trades refermés
- * portent déjà leurs deux côtés de frais ; une position encore ouverte n'a payé
- * que son entrée, d'où `entryFee`.
- */
-function equityAt(
-  side: PositionSide,
-  candle: AnalysisCandle,
-  trades: readonly BacktestTrade[],
-  inWindow: readonly Position[],
-  entryFee: number,
-): number {
-  const realized = trades
-    .filter((t) => t.side === side && t.exitTime <= candle.time)
-    .reduce((sum, t) => sum + t.netReturnPercent, 0);
-
-  const unrealized = inWindow
-    .filter((p) => p.side === side && isOpenAt(p, candle.time))
-    .reduce((sum, p) => sum + returnPercent(side, p.entryPrice, candle.close) - entryFee, 0);
-
-  return realized + unrealized;
+  const exited = sumFractions(p.exits);
+  if (exited > 1 + WHOLE_TOLERANCE) return `its exits add up to ${exited} of the position`;
+  return null;
 }
 
 function summarize(
@@ -879,16 +1078,20 @@ function summarize(
   curve: readonly { time: number; value: number }[],
   adverseCurve: readonly AdversePoint[],
 ): BacktestStats {
-  // Gagnants et perdants comptés **net** : un trade à +0,02 % brut est une
-  // perte en taker, et un taux de réussite brut flatterait exactement les
-  // trades que les frais emportent.
   const wins = trades.filter((t) => t.netReturnPercent > 0).length;
   const losses = trades.filter((t) => t.netReturnPercent < 0).length;
 
   const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0);
+  const legs = trades.flatMap((t) => t.exits);
+  const exitsByReason = Object.fromEntries(
+    BACKTEST_EXIT_REASONS.map((reason) => [reason, legs.filter((l) => l.reason === reason).length]),
+  ) as Record<BacktestExitReason, number>;
 
   return {
     trades: trades.length,
+    latentEntries: trades.filter((t) => t.entryKind === 'latent').length,
+    exitsByReason,
+    decidedByConvention: trades.filter((t) => t.decidedByConvention).length,
     wins,
     losses,
     breakeven: trades.length - wins - losses,
@@ -1025,14 +1228,13 @@ function holdOf(
 }
 
 /**
- * La part des bougies où au moins une position est ouverte.
+ * La part des bougies où une position est ouverte à la clôture.
  *
- * Mesurée sur **toutes** les positions, héritées comprises — la même règle que
- * `measureOverlap`, et pour la même raison : une position ouverte avant la
+ * Mesurée sur **toutes** les positions, héritées comprises : une position ouverte avant la
  * fenêtre n'entre dans aucun chiffre, mais elle occupe bien le compte.
  */
 function exposureOf(
-  positions: readonly Position[],
+  positions: readonly SimulatedPosition[],
   windowCandles: readonly AnalysisCandle[],
 ): number {
   if (windowCandles.length === 0) return 0;
