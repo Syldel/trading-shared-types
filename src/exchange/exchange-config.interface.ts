@@ -84,9 +84,13 @@ export interface StrategySide {
  * Les règles de signal d'un côté, et si elles décident.
  *
  * ⚠️ `enabled: false` ne veut **pas** dire « plus de signal ». Des règles
- * désactivées n'entrent pas et **ne font jamais sortir** ; des règles actives
- * dont le signal est retombé font sortir, selon `exitBehavior`. Confondre les
- * deux fermerait une position ouverte par un latent au passage suivant.
+ * désactivées n'entrent pas et **ne font jamais sortir**. Des règles actives
+ * ne font sortir que sur un `EXIT` de leur timeline **survenu après
+ * l'ouverture** de la position, selon `exitBehavior` : l'absence de signal
+ * n'est pas une sortie (décidé le 2026-11-26, « la sortie sur un changement
+ * d'avis », `hyperliquid-mobile/docs/strategies/strategy-model.md`). Une
+ * position ouverte par un latent ou à la main est donc tenue tant que les
+ * règles ne changent pas d'avis.
  */
 export interface SideSignals extends SideRules {
   enabled: boolean;
