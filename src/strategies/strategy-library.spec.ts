@@ -1,0 +1,179 @@
+import { describe, expect, it } from '@jest/globals';
+import {
+  checkStrategyLibraryDocument,
+  MAX_STRATEGY_DESCRIPTION_LENGTH,
+  MAX_STRATEGY_DOCUMENT_CHARS,
+  MAX_STRATEGY_NAME_LENGTH,
+  type StrategyLibraryDocument,
+  type StrategyLibraryIssueCode,
+} from './strategy-library.js';
+import type { LogicalGroup } from './strategy-engine.type.js';
+
+/**
+ * Ce que le compte accepte de ranger dans la bibliothèque. Il ne connaît pas le catalogue : il
+ * contrôle la forme et la taille, jamais le sens. L'app applique le même contrôle avant d'envoyer.
+ */
+const ABOVE_100: LogicalGroup = {
+  type: 'logical',
+  operator: 'AND',
+  conditions: [
+    {
+      type: 'comparison',
+      left: { type: 'price', field: 'close' },
+      operator: 'GT',
+      right: { type: 'number', value: 100 },
+    },
+  ],
+};
+
+/** Un document tel que l'app l'écrit aujourd'hui : `st_` et un UUID, la forme 2. */
+const DOCUMENT: StrategyLibraryDocument = {
+  id: 'st_c0db1eb1-ee7a-4a02-9bdd-a3dbada738f0',
+  name: 'Basic HMA 9X21',
+  block: {
+    exitBehavior: 'STRATEGY_SIGNAL',
+    long: { signals: { enabled: true, entry: ABOVE_100 } },
+  },
+  createdAt: 1_795_000_000_000,
+  updatedAt: 1_795_000_100_000,
+  schemaVersion: 2,
+};
+
+const codesOf = (raw: unknown): StrategyLibraryIssueCode[] =>
+  checkStrategyLibraryDocument(raw).map((issue) => issue.code);
+
+describe('checkStrategyLibraryDocument', () => {
+  it('accepts a document as the app writes it', () => {
+    expect(checkStrategyLibraryDocument(DOCUMENT)).toEqual([]);
+  });
+
+  // Le compte range les brouillons : le sens d'un bloc appartient au bot.
+  it('accepts a draft with no rule at all', () => {
+    expect(codesOf({ ...DOCUMENT, block: { exitBehavior: 'STRATEGY_SIGNAL' } })).toEqual([]);
+  });
+
+  it('accepts the fallback id the app produces without crypto.randomUUID', () => {
+    expect(codesOf({ ...DOCUMENT, id: 'st_mfz3k2a1_4' })).toEqual([]);
+  });
+
+  // Un build plus récent peut écrire une forme 3 : le compte la range sans l'interpréter.
+  it('accepts a schema version newer than this package knows', () => {
+    expect(codesOf({ ...DOCUMENT, schemaVersion: 3 })).toEqual([]);
+  });
+
+  it('refuses what is not an object', () => {
+    expect(codesOf(null)).toEqual(['NOT_AN_OBJECT']);
+    expect(codesOf([DOCUMENT])).toEqual(['NOT_AN_OBJECT']);
+    expect(codesOf('{}')).toEqual(['NOT_AN_OBJECT']);
+  });
+
+  // Rangé sans être lu, il vieillirait en silence ; écarté, il disparaîtrait sans être vu.
+  it('names an unknown field instead of storing or dropping it', () => {
+    const issues = checkStrategyLibraryDocument({ ...DOCUMENT, rules: {} });
+
+    expect(issues).toEqual([expect.objectContaining({ code: 'UNKNOWN_FIELD', field: 'rules' })]);
+  });
+
+  // Un document 1 porte `rules` et non `block` : l'app le migre avant de l'envoyer.
+  it('refuses a document of schema 1, which the app migrates first', () => {
+    const schema1 = { ...DOCUMENT, block: undefined, rules: {}, schemaVersion: 1 };
+
+    expect(codesOf(schema1)).toEqual(['UNKNOWN_FIELD', 'INVALID_BLOCK', 'INVALID_SCHEMA_VERSION']);
+  });
+
+  it.each([
+    ['empty', ''],
+    ['with a space', 'st 1'],
+    ['with a slash', 'st/1'],
+    ['too long', `st_${'a'.repeat(78)}`],
+    ['not a text', 42],
+  ])('refuses an id %s', (_label, id) => {
+    expect(codesOf({ ...DOCUMENT, id })).toEqual(['INVALID_ID']);
+  });
+
+  it.each([
+    ['empty', ''],
+    ['blank', '   '],
+    // L'app enregistre un nom rogné : un espace en bord dit un document écrit ailleurs.
+    ['untrimmed', ' Breakout'],
+    ['too long', 'a'.repeat(MAX_STRATEGY_NAME_LENGTH + 1)],
+    ['missing', undefined],
+  ])('refuses a name %s', (_label, name) => {
+    expect(codesOf({ ...DOCUMENT, name })).toEqual(['INVALID_NAME']);
+  });
+
+  it('accepts a name at its maximum length', () => {
+    expect(codesOf({ ...DOCUMENT, name: 'a'.repeat(MAX_STRATEGY_NAME_LENGTH) })).toEqual([]);
+  });
+
+  it('accepts no description, and refuses one too long or not a text', () => {
+    expect(codesOf({ ...DOCUMENT, description: 'Crosses' })).toEqual([]);
+    expect(
+      codesOf({ ...DOCUMENT, description: 'a'.repeat(MAX_STRATEGY_DESCRIPTION_LENGTH + 1) }),
+    ).toEqual(['INVALID_DESCRIPTION']);
+    expect(codesOf({ ...DOCUMENT, description: 3 })).toEqual(['INVALID_DESCRIPTION']);
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['an array', []],
+    ['null', null],
+  ])('refuses a block %s', (_label, block) => {
+    expect(codesOf({ ...DOCUMENT, block })).toEqual(['INVALID_BLOCK']);
+  });
+
+  it.each([
+    ['below 2', 1],
+    ['not whole', 2.5],
+    ['a text', '2'],
+  ])('refuses a schema version %s', (_label, schemaVersion) => {
+    expect(codesOf({ ...DOCUMENT, schemaVersion })).toEqual(['INVALID_SCHEMA_VERSION']);
+  });
+
+  it.each([
+    ['an ISO text', '2026-11-27T10:00:00Z'],
+    ['negative', -1],
+    ['fractional', 1.5],
+  ])('refuses an edit time that is %s', (_label, updatedAt) => {
+    expect(checkStrategyLibraryDocument({ ...DOCUMENT, updatedAt })).toEqual([
+      expect.objectContaining({ code: 'INVALID_TIMESTAMP', field: 'updatedAt' }),
+    ]);
+  });
+
+  describe('the size of a document', () => {
+    /** Un document dont le JSON fait exactement `size` caractères, rempli par son bloc. */
+    function documentOfSize(size: number): unknown {
+      const padded = (length: number) => ({
+        ...DOCUMENT,
+        block: { ...DOCUMENT.block, short: { note: 'x'.repeat(length) } },
+      });
+      return padded(size - JSON.stringify(padded(0)).length);
+    }
+
+    it('accepts a document at the limit', () => {
+      const document = documentOfSize(MAX_STRATEGY_DOCUMENT_CHARS);
+
+      expect(JSON.stringify(document).length).toBe(MAX_STRATEGY_DOCUMENT_CHARS);
+      expect(codesOf(document)).toEqual([]);
+    });
+
+    it('refuses a document one character above the limit, saying how long it is', () => {
+      const issues = checkStrategyLibraryDocument(documentOfSize(MAX_STRATEGY_DOCUMENT_CHARS + 1));
+
+      expect(issues.map((issue) => issue.code)).toEqual(['DOCUMENT_TOO_LARGE']);
+      expect(issues[0]?.message).toContain(String(MAX_STRATEGY_DOCUMENT_CHARS + 1));
+    });
+  });
+
+  // Chaque anomalie est nommée : corriger l'une ne doit pas en révéler une autre au tour suivant.
+  it('reports every issue at once', () => {
+    expect(codesOf({ id: '', name: '', block: null, schemaVersion: 1 })).toEqual([
+      'INVALID_ID',
+      'INVALID_NAME',
+      'INVALID_BLOCK',
+      'INVALID_SCHEMA_VERSION',
+      'INVALID_TIMESTAMP',
+      'INVALID_TIMESTAMP',
+    ]);
+  });
+});

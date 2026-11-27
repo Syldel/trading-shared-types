@@ -12,6 +12,7 @@ mobile app. Zero runtime dependencies, zero framework decorators — only `type`
 - `chart.type.ts` — `ChartInterval`, `ReadableChartInterval`, `chartIntervalMap`, `chartIntervalToMinutes`
 - `analysis-candle.type.ts` — `AnalysisCandle`
 - `analysis.type.ts` — contract for `POST /analysis` (`AnalysisRequest`, `AnalysisResponse`, `IndicatorRequest`...)
+- `strategy-library.ts` — contract of the strategy library stored on the account by `nest-mongo-user` (`StrategyLibraryDocument`, `StrategyLibraryRecord`, `StrategyLibraryWrite`, the `409`/`400` bodies) and `checkStrategyLibraryDocument`, the shape and size check both the app and the account apply
 
 ## Installing this package
 
