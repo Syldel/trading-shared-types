@@ -224,6 +224,12 @@ export interface LatentOrderEntry {
   anchor: PriceAnchor;
   condition?: RuleNode;
   distance: PriceDistance;
+  /**
+   * La part du capital alloué à la paire que l'ordre engage, dans ]0, 100]. Les
+   * latents **actifs** d'un côté ne dépassent pas 100 % ensemble : une bougie
+   * qui les traverse tous les remplit tous. La validation refuse le reste
+   * (`INVALID_LATENT_SIZE`, `LATENT_SIZE_OVER_ALLOCATION`).
+   */
   sizePercent: number;
 }
 

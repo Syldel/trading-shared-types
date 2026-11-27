@@ -103,6 +103,8 @@ export type StrategyStructureIssueCode =
   | 'LEGACY_STRATEGY_SHAPE'
   | 'RETIRED_LATENT_SIDE'
   | 'UNSUPPORTED_LATENT_ORDER_TYPE'
+  | 'INVALID_LATENT_SIZE'
+  | 'LATENT_SIZE_OVER_ALLOCATION'
   | 'UNKNOWN_EXIT_BEHAVIOR'
   | 'INVALID_SIDE_SIGNALS'
   | 'SIGNALS_ON_CODED_STRATEGY'
@@ -1097,6 +1099,81 @@ function collectLatentEntryIssues(
   return issues;
 }
 
+/**
+ * ============================================================================
+ * 📐 CE QU'UN CÔTÉ PEUT METTRE AU CARNET
+ *
+ * Un latent prend `sizePercent` du capital alloué à la paire (`ratio`). Entre
+ * deux passages, rien n'annule les autres latents d'un côté : une bougie qui
+ * les traverse tous les remplit tous, avant que la règle « en position »
+ * n'annule le reste (`nest-trading-bot/docs/known-gaps.md`, « Deux latents d'un
+ * même côté s'annulaient l'un l'autre »). Le pire cas d'un côté est donc la
+ * **somme** de ses latents actifs. Décidé le 2026-11-27 : elle ne dépasse pas
+ * l'allocation, soit 100 %. Avant, rien ne bornait une taille, même seule : un
+ * latent à 250 % posait deux fois et demie l'allocation.
+ *
+ * Deux refus :
+ *
+ * - `INVALID_LATENT_SIZE` — une taille absente, non finie, nulle, négative ou
+ *   au-delà de 100. Le bot lisait une taille absente comme 100 % : un défaut
+ *   qui engage tout le capital ne se suppose pas ;
+ * - `LATENT_SIZE_OVER_ALLOCATION` — les latents **actifs** d'un côté dépassent
+ *   100 % ensemble. Un latent éteint n'est pas posé : il ne compte pas, comme
+ *   une protection éteinte dans la somme que l'app contrôle.
+ *
+ * Les deux côtés se bornent séparément : un long et un short ne s'additionnent
+ * pas, le premier rempli fait annuler l'autre au passage suivant, et le second
+ * réduirait la position plutôt que de la faire grandir.
+ * ============================================================================
+ */
+const MAX_SIDE_LATENT_PERCENT = 100;
+
+function isValidLatentSize(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value > 0 &&
+    value <= MAX_SIDE_LATENT_PERCENT
+  );
+}
+
+function collectLatentSizeIssues(
+  latent: readonly unknown[],
+  sidePath: string,
+): StrategyValidationIssue[] {
+  const issues: StrategyValidationIssue[] = [];
+  let activeSum = 0;
+
+  latent.forEach((entry, index) => {
+    const size = asRecord(entry)?.sizePercent;
+    if (!isValidLatentSize(size)) {
+      issues.push({
+        path: `${sidePath}.latent[${index}].sizePercent`,
+        code: 'INVALID_LATENT_SIZE',
+        message:
+          `Latent entry at ${sidePath}.latent[${index}] has sizePercent ${String(size)}: ` +
+          `it must be a number above 0 and at most ${MAX_SIDE_LATENT_PERCENT}, ` +
+          `the share of the pair's allocated capital the order engages.`,
+      });
+      return;
+    }
+    if (isActiveEntry(entry)) activeSum += size;
+  });
+
+  if (activeSum > MAX_SIDE_LATENT_PERCENT) {
+    issues.push({
+      path: `${sidePath}.latent`,
+      code: 'LATENT_SIZE_OVER_ALLOCATION',
+      message:
+        `The active latent entries at ${sidePath}.latent engage ${Math.round(activeSum * 100) / 100} % ` +
+        `of the pair's allocated capital together: at most ${MAX_SIDE_LATENT_PERCENT} %. ` +
+        `A candle that crosses them all fills them all before the next pass can cancel the rest.`,
+    });
+  }
+
+  return issues;
+}
+
 /** Une entrée compte si elle n'est pas désactivée : `enabled` absent vaut actif. */
 function isActiveEntry(entry: unknown): boolean {
   return asRecord(entry)?.enabled !== false;
@@ -1182,6 +1259,7 @@ function collectStrategyIssuesOf(
         issues.push(...collectLatentEntryIssues(entry, side, entryPath));
         if (isActiveEntry(entry)) canAct = true;
       });
+      issues.push(...collectLatentSizeIssues(half.latent, sidePath));
     }
 
     if (Array.isArray(half.protective)) {

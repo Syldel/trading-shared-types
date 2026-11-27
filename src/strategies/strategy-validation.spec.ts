@@ -1280,6 +1280,84 @@ describe('collectPairIssues', () => {
         expect(issues[0]!.allowed).toEqual(['limit']);
       },
     );
+
+    // Décidé le 2026-11-27 : une bougie qui traverse tous les latents d'un côté les remplit tous.
+    describe('their size', () => {
+      const latentOf = (sizePercent: unknown, extra: Record<string, unknown> = {}) => ({
+        ...SOUND_LATENT,
+        sizePercent,
+        ...extra,
+      });
+
+      it.each([0, -10, 100.5, 250, Number.NaN, '50', undefined])(
+        'refuses a size of %s, which is not a share of the allocation',
+        (sizePercent) => {
+          const issues = collectPairIssues(
+            pairWith(rulesStrategy({ long: { latent: [latentOf(sizePercent)] } })),
+          );
+
+          expect(issues.map((issue) => issue.code)).toEqual(['INVALID_LATENT_SIZE']);
+          expect(issues[0]!.path).toBe('BTC.strategy.long.latent[0].sizePercent');
+        },
+      );
+
+      it('accepts several latents of one side that engage the allocation exactly', () => {
+        expect(
+          codesOf(pairWith(rulesStrategy({ long: { latent: [latentOf(60), latentOf(40)] } }))),
+        ).toEqual([]);
+      });
+
+      it('refuses the latents of one side that engage more than the allocation together', () => {
+        const issues = collectPairIssues(
+          pairWith(rulesStrategy({ short: { latent: [latentOf(60), latentOf(50)] } })),
+        );
+
+        expect(issues.map((issue) => issue.code)).toEqual(['LATENT_SIZE_OVER_ALLOCATION']);
+        expect(issues[0]!.path).toBe('BTC.strategy.short.latent');
+        expect(issues[0]!.message).toContain('110 %');
+      });
+
+      // Le bot ne pose pas un latent éteint : il n'engage rien.
+      it('leaves a disabled latent out of the sum', () => {
+        expect(
+          codesOf(
+            pairWith(
+              rulesStrategy({
+                long: { latent: [latentOf(100), latentOf(100, { enabled: false })] },
+              }),
+            ),
+          ),
+        ).toEqual([]);
+      });
+
+      // Un long et un short ne s'additionnent pas : le second remplissage réduirait la position.
+      it('bounds each side on its own', () => {
+        expect(
+          codesOf(
+            pairWith(
+              rulesStrategy({
+                long: { latent: [latentOf(100)] },
+                short: { latent: [latentOf(100)] },
+              }),
+            ),
+          ),
+        ).toEqual([]);
+      });
+
+      it('still checks the size of a disabled latent, which can be switched back on', () => {
+        expect(
+          codesOf(
+            pairWith(
+              rulesStrategy({
+                long: {
+                  latent: [latentOf(50), latentOf(500, { enabled: false })],
+                },
+              }),
+            ),
+          ),
+        ).toEqual(['INVALID_LATENT_SIZE']);
+      });
+    });
   });
 
   it('returns nothing for a pair without strategy', () => {
