@@ -1,4 +1,5 @@
 import { chartIntervalMap } from '../chart.type.js';
+import { MAX_STRATEGY_NAME_LENGTH, STRATEGY_ID_PATTERN } from '../strategies/strategy-library.js';
 import type { IExchangePair } from './exchange-config.interface.js';
 
 /**
@@ -21,7 +22,11 @@ import type { IExchangePair } from './exchange-config.interface.js';
  *
  * **Ce que lit le bot ne change pas** : `/internal/users` et `/auth/me`
  * assemblent `tradingSettings.<exchange>.pairs` depuis la collection, dans la
- * forme `IExchangePair` d'avant, sans `id` ni `version`.
+ * forme `IExchangePair` d'avant, sans `id` ni `version` (`exchangePairOf`).
+ *
+ * **Une paire dit d'où vient sa stratégie** (étape 5c2, 2026-12-01) : la
+ * `provenance` nomme le document de la bibliothèque appliqué et sa version.
+ * Elle reste au compte et à l'app ; le bot ne la reçoit pas.
  *
  * **Le compte ne contrôle que la forme et la taille** (`checkPairDocument`).
  * Le sens de la stratégie appartient au bot, qui la revalide à chaque passage.
@@ -42,8 +47,37 @@ import type { IExchangePair } from './exchange-config.interface.js';
  * ============================================================================
  */
 
-/** Une paire telle que l'app l'écrit : `IExchangePair`, à l'identique. */
-export type PairDocument = IExchangePair;
+/**
+ * D'où vient la stratégie d'une paire : le document de la bibliothèque qu'on lui a appliqué
+ * (étape 5c2, 2026-12-01, `hyperliquid-mobile/docs/strategies/strategy-model.md`, « Une paire
+ * garde une copie, et sa provenance »).
+ *
+ * La paire garde toujours sa **copie** : la provenance ne la remplace pas, elle dit de quelle
+ * version de quel document elle a été tirée. C'est ce qui permet à l'app de dire qu'une version
+ * plus récente existe, et de l'appliquer par un geste explicite, avec le verdict du bot — jamais
+ * en silence, puisque la bibliothèque accepte les brouillons.
+ */
+export interface PairProvenance {
+  /** L'`id` du document de la bibliothèque (`StrategyLibraryRecord.id`, `st_…`). */
+  strategyId: string;
+  /**
+   * La version **du compte** du document appliqué (`StrategyLibraryRecord.version`), et non une
+   * version locale : deux appareils lisent ainsi la même chose. Un document jamais rangé sur le
+   * compte n'en a pas, et ne peut donc pas être la provenance d'une paire.
+   */
+  version: number;
+  /**
+   * Son nom au moment de l'appliquer : la paire peut encore dire d'où elle vient quand le document
+   * a quitté la bibliothèque. Le nom courant, s'il existe, est celui de la bibliothèque.
+   */
+  name: string;
+}
+
+/**
+ * Une paire telle que l'app l'écrit : `IExchangePair`, plus sa provenance. La provenance est au
+ * compte et à l'app ; le bot lit `exchangePairOf`, qui ne la porte pas.
+ */
+export type PairDocument = IExchangePair & { provenance?: PairProvenance };
 
 /**
  * Une paire telle que le compte la renvoie : le document, plus ce que le
@@ -210,6 +244,7 @@ export type PairIssueCode =
   | 'INVALID_ENABLED'
   | 'INVALID_INTERVAL'
   | 'INVALID_STRATEGY'
+  | 'INVALID_PROVENANCE'
   | 'DOCUMENT_TOO_LARGE';
 
 export interface PairIssue {
@@ -220,25 +255,50 @@ export interface PairIssue {
 }
 
 /**
- * Les champs d'une paire, dans l'ordre où le bot les a toujours lus.
+ * Les champs que le bot lit d'une paire, dans l'ordre où il les a toujours lus.
  *
- * ⚠️ La liste doit couvrir `PairDocument` entier : un champ ajouté un jour à
- * `IExchangePair` sans l'être ici serait refusé (`UNKNOWN_FIELD`) à chaque
- * écriture, et n'arriverait jamais au bot. `PairFieldsCoverPairDocument` fait
- * échouer la compilation dans ce cas, plutôt qu'à la première écriture.
+ * ⚠️ La liste doit couvrir `IExchangePair` entier : un champ ajouté un jour à
+ * `IExchangePair` sans l'être ici n'arriverait jamais au bot.
+ * `ExchangePairFieldsCoverIExchangePair` fait échouer la compilation dans ce
+ * cas, plutôt qu'en production.
  */
-const PAIR_FIELD_LIST = [
+const EXCHANGE_PAIR_FIELD_LIST = [
   'name',
   'ratio',
   'enabled',
   'interval',
   'strategy',
+] as const satisfies readonly (keyof IExchangePair)[];
+
+type ExchangePairFieldsCoverIExchangePair =
+  Exclude<keyof IExchangePair, (typeof EXCHANGE_PAIR_FIELD_LIST)[number]> extends never
+    ? true
+    : never;
+const EXCHANGE_PAIR_FIELDS_COVER: ExchangePairFieldsCoverIExchangePair = true;
+void EXCHANGE_PAIR_FIELDS_COVER;
+
+/**
+ * Les champs qu'une paire range : ceux du bot, et la provenance.
+ *
+ * ⚠️ La liste doit couvrir `PairDocument` entier : un champ absent d'ici serait
+ * refusé (`UNKNOWN_FIELD`) à chaque écriture. `PairFieldsCoverPairDocument`
+ * fait échouer la compilation dans ce cas, plutôt qu'à la première écriture.
+ */
+const PAIR_FIELD_LIST = [
+  ...EXCHANGE_PAIR_FIELD_LIST,
+  'provenance',
 ] as const satisfies readonly (keyof PairDocument)[];
 
 type PairFieldsCoverPairDocument =
   Exclude<keyof PairDocument, (typeof PAIR_FIELD_LIST)[number]> extends never ? true : never;
 const PAIR_FIELDS_COVER_PAIR_DOCUMENT: PairFieldsCoverPairDocument = true;
 void PAIR_FIELDS_COVER_PAIR_DOCUMENT;
+
+const PROVENANCE_FIELD_LIST = [
+  'strategyId',
+  'version',
+  'name',
+] as const satisfies readonly (keyof PairProvenance)[];
 
 const PAIR_FIELDS: ReadonlySet<string> = new Set<string>(PAIR_FIELD_LIST);
 
@@ -282,7 +342,7 @@ export function checkPairDocument(raw: unknown, prefix = ''): PairIssue[] {
     }
   }
 
-  const { name, ratio, enabled, interval, strategy } = raw;
+  const { name, ratio, enabled, interval, strategy, provenance } = raw;
 
   if (
     typeof name !== 'string' ||
@@ -327,6 +387,10 @@ export function checkPairDocument(raw: unknown, prefix = ''): PairIssue[] {
       field: `${prefix}strategy`,
       message: 'The strategy must be a JSON object.',
     });
+  }
+
+  if (provenance !== undefined) {
+    issues.push(...checkProvenance(provenance, `${prefix}provenance`));
   }
 
   const size = JSON.stringify(raw).length;
@@ -411,17 +475,92 @@ export function checkExchangeSwitch(raw: unknown): PairIssue[] {
 }
 
 /**
- * Ce que le bot lit d'une paire rangée : `IExchangePair`, sans ce que le
- * compte seul écrit. Les champs sont recopiés un à un depuis la liste de la
- * paire, et non retirés du reste : un champ ajouté un jour à `PairRecord`
- * (l'historique, une provenance) n'arrive pas au bot sans qu'on le décide.
+ * Ce que le bot lit d'une paire : `IExchangePair`, rien d'autre — ni ce que le
+ * compte seul écrit (`id`, `version`, dates), ni la provenance. Les champs sont
+ * recopiés un à un depuis la liste du bot, et non retirés du reste : un champ
+ * ajouté un jour à la paire (l'historique) n'arrive pas au bot sans qu'on le
+ * décide.
+ *
+ * Remplace `pairDocumentOf` avec `storablePairOf` depuis 0.43.0 : l'ancien nom
+ * servait à la fois au bot et à l'app, et la provenance sépare ces deux usages.
+ * Il a disparu plutôt que de changer de sens, pour que chaque appel choisisse.
  */
-export function pairDocumentOf(record: PairRecord): PairDocument {
-  const document: Record<string, unknown> = {};
-  for (const field of PAIR_FIELD_LIST) {
-    if (record[field] !== undefined) document[field] = record[field];
+export function exchangePairOf(pair: PairDocument): IExchangePair {
+  return pick(pair, EXCHANGE_PAIR_FIELD_LIST) as IExchangePair;
+}
+
+/**
+ * La paire telle que le compte la range et que l'app la réécrit : `PairDocument`,
+ * provenance comprise, sans ce que le serveur seul écrit (`id`, `exchange`,
+ * `version`, dates) — que `checkPairDocument` refuserait (`UNKNOWN_FIELD`).
+ */
+export function storablePairOf(pair: PairDocument): PairDocument {
+  return pick(pair, PAIR_FIELD_LIST) as PairDocument;
+}
+
+function pick(source: object, fields: readonly string[]): Record<string, unknown> {
+  const picked: Record<string, unknown> = {};
+  for (const field of fields) {
+    const value = (source as Record<string, unknown>)[field];
+    if (value !== undefined) picked[field] = value;
   }
-  return document as PairDocument;
+  return picked;
+}
+
+/**
+ * Une provenance : ses trois champs, et rien d'autre. Un `id` hors du motif de
+ * la bibliothèque, une version qui ne vient pas du compte (0, décimale) ou un
+ * nom qu'elle n'accepterait pas désignent un document qui ne peut pas exister.
+ */
+function checkProvenance(raw: unknown, field: string): PairIssue[] {
+  if (!isPlainObject(raw)) {
+    return [
+      {
+        code: 'INVALID_PROVENANCE',
+        field,
+        message: 'The provenance must be a JSON object: strategyId, version, name.',
+      },
+    ];
+  }
+
+  // Une clé de trop est refusée, comme sur la paire : rangée sans être lue, elle vieillirait en
+  // silence sur chaque paire qui la porte.
+  const issues: PairIssue[] = Object.keys(raw)
+    .filter((key) => !(PROVENANCE_FIELD_LIST as readonly string[]).includes(key))
+    .map((key) => ({
+      code: 'UNKNOWN_FIELD' as const,
+      field: `${field}.${key}`,
+      message: `Unknown field "${key}": a provenance holds only ${PROVENANCE_FIELD_LIST.join(', ')}.`,
+    }));
+
+  const { strategyId, version, name } = raw;
+  if (typeof strategyId !== 'string' || !STRATEGY_ID_PATTERN.test(strategyId)) {
+    issues.push({
+      code: 'INVALID_PROVENANCE',
+      field: `${field}.strategyId`,
+      message: 'The provenance strategyId must be the id of a library document.',
+    });
+  }
+  if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) {
+    issues.push({
+      code: 'INVALID_PROVENANCE',
+      field: `${field}.version`,
+      message: 'The provenance version must be the account version of the document, 1 or more.',
+    });
+  }
+  if (
+    typeof name !== 'string' ||
+    name.trim().length === 0 ||
+    name !== name.trim() ||
+    name.length > MAX_STRATEGY_NAME_LENGTH
+  ) {
+    issues.push({
+      code: 'INVALID_PROVENANCE',
+      field: `${field}.name`,
+      message: `The provenance name must be a trimmed, non-empty text of at most ${MAX_STRATEGY_NAME_LENGTH} characters.`,
+    });
+  }
+  return issues;
 }
 
 function unknownFields(raw: Record<string, unknown>, known: readonly string[]): PairIssue[] {

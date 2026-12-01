@@ -151,9 +151,16 @@ export type StrategyLibraryErrorBody =
  * hors ligne plus longtemps, qui renverrait le document à la version qu'il
  * connaît, reçoit `409 STALE_VERSION` avec `current: null`, et l'app le dit
  * au lieu de le recréer. ⚠️ En revanche, l'app ne peut plus distinguer une
- * trace purgée d'un document que le compte n'a jamais vu : un document
- * absent de `GET /strategies` et sans écriture en attente se retire donc en
- * local, le compte faisant autorité (étape 5c).
+ * trace purgée d'un document que le compte n'a jamais vu, ni d'un compte
+ * vidé ou remplacé. Ce contrat prévoyait de retirer en local un document
+ * absent de `GET /strategies` et sans écriture en attente ; l'étape 5c1
+ * (2026-12-01) a fait l'inverse : l'app **demande**, le retirer ici ou le
+ * renvoyer au compte (`hyperliquid-mobile/docs/strategies/strategy-model.md`,
+ * « La synchronisation telle que 5c1 l'a faite »).
+ *
+ * Une paire qui en avait tiré sa stratégie garde sa copie et le nom du
+ * document (`PairProvenance.name`) : elle dit d'où elle vient même après la
+ * purge.
  */
 export const STRATEGY_TRACE_RETENTION_DAYS = 90;
 
