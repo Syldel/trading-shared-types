@@ -8,6 +8,7 @@ mobile app. Zero runtime dependencies, zero framework decorators — only `type`
 
 - `strategy-engine.type.ts` — strategy rule AST (`RuleNode`, `Operand`, `IndicatorOperand`, `ComparisonCondition`, `TrendCondition`, `LogicalGroup`...)
 - `exchange-config.interface.ts` — exchange/pair/strategy config (`IExchange`, `IExchangeStrategy`, `LatentOrderStrategy`, `ProtectiveOrderStrategy`...)
+- `exchange-pairs.ts` — contract of the pairs stored one by one on the account by `nest-mongo-user` (`PairRecord`, `PairCreate`, `PairWrite`, `ExchangeSwitch`, the `409`/`400`/`404` bodies), the checks both the app and the account apply (`checkPairCreate`, `checkPairWrite`, `checkPairDocument`...) and `pairDocumentOf`, the `IExchangePair` the bot reads
 - `exchange-meta.type.ts` — contract for `GET /exchanges/meta` (`ExchangesMetaResponse`, `IndicatorMetadata`, `StrategyMeta`...)
 - `chart.type.ts` — `ChartInterval`, `ReadableChartInterval`, `chartIntervalMap`, `chartIntervalToMinutes`
 - `analysis-candle.type.ts` — `AnalysisCandle`
