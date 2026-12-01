@@ -1,6 +1,8 @@
 import { describe, expect, it } from '@jest/globals';
 import {
   checkStrategyLibraryDocument,
+  checkStrategyLibraryExpectedVersion,
+  checkStrategyLibraryWrite,
   MAX_STRATEGY_DESCRIPTION_LENGTH,
   MAX_STRATEGY_DOCUMENT_CHARS,
   MAX_STRATEGY_NAME_LENGTH,
@@ -175,5 +177,79 @@ describe('checkStrategyLibraryDocument', () => {
       'INVALID_TIMESTAMP',
       'INVALID_TIMESTAMP',
     ]);
+  });
+});
+
+describe('checkStrategyLibraryWrite', () => {
+  const write = (body: Record<string, unknown>) => checkStrategyLibraryWrite(body, DOCUMENT.id);
+
+  it('accepts a first write at version 0', () => {
+    expect(write({ document: DOCUMENT, expectedVersion: 0 })).toEqual([]);
+  });
+
+  it('accepts a write at a stored version', () => {
+    expect(write({ document: DOCUMENT, expectedVersion: 7 })).toEqual([]);
+  });
+
+  // Un corps envoyé à la mauvaise adresse rangerait le document sous un autre `id`.
+  it('refuses a document sent to the address of another id', () => {
+    const issues = checkStrategyLibraryWrite(
+      { document: DOCUMENT, expectedVersion: 0 },
+      'st_other',
+    );
+
+    expect(issues).toEqual([
+      expect.objectContaining({ code: 'ID_MISMATCH', field: 'document.id' }),
+    ]);
+    expect(issues[0]?.message).toContain('st_other');
+  });
+
+  it('names the fields of the document under document.', () => {
+    expect(write({ document: { ...DOCUMENT, name: '' }, expectedVersion: 0 })).toEqual([
+      expect.objectContaining({ code: 'INVALID_NAME', field: 'document.name' }),
+    ]);
+  });
+
+  it('refuses a missing document as a document issue', () => {
+    expect(write({ expectedVersion: 0 })).toEqual([
+      expect.objectContaining({ code: 'NOT_AN_OBJECT', field: 'document' }),
+    ]);
+  });
+
+  it.each([
+    ['a negative version', -1],
+    ['a fractional version', 1.5],
+    ['a version as text', '3'],
+    ['no version', undefined],
+  ])('refuses %s', (_label, expectedVersion) => {
+    expect(write({ document: DOCUMENT, expectedVersion }).map((issue) => issue.code)).toEqual([
+      'INVALID_EXPECTED_VERSION',
+    ]);
+  });
+
+  // Rangé sans être lu, un champ de plus vieillirait en silence.
+  it('refuses an unknown field of the body', () => {
+    expect(write({ document: DOCUMENT, expectedVersion: 0, force: true })).toEqual([
+      expect.objectContaining({ code: 'UNKNOWN_FIELD', field: 'force' }),
+    ]);
+  });
+
+  it('refuses a body that is not an object', () => {
+    expect(checkStrategyLibraryWrite([], DOCUMENT.id).map((issue) => issue.code)).toEqual([
+      'NOT_AN_OBJECT',
+    ]);
+  });
+});
+
+describe('checkStrategyLibraryExpectedVersion', () => {
+  // On ne supprime que ce qui a été rangé : une suppression à 0 ne désigne rien.
+  it('refuses version 0 for a deletion', () => {
+    expect(checkStrategyLibraryExpectedVersion(0, 1).map((issue) => issue.code)).toEqual([
+      'INVALID_EXPECTED_VERSION',
+    ]);
+  });
+
+  it('accepts version 1 for a deletion', () => {
+    expect(checkStrategyLibraryExpectedVersion(1, 1)).toEqual([]);
   });
 });

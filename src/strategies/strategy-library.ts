@@ -24,6 +24,21 @@ import type { IExchangeStrategy, StrategySideKey } from '../exchange/exchange-co
  *
  * Partagé pour que le contrôle soit le même des deux côtés : l'app sait
  * avant d'envoyer qu'un document serait refusé, et le dit.
+ *
+ * Routes (toutes sous jeton utilisateur, le propriétaire étant pris dans le
+ * jeton ; aucune ne voit les documents d'un autre compte) :
+ *
+ * | route                                      | corps / réponse                                   |
+ * | ------------------------------------------ | ------------------------------------------------- |
+ * | `GET /strategies`                          | → `StrategyLibraryRecord[]`, traces comprises     |
+ * | `PUT /strategies/:id`                      | `StrategyLibraryWrite` → `StrategyLibraryRecord`  |
+ * | `DELETE /strategies/:id?expectedVersion=n` | → `StrategyLibraryRecord`, la trace               |
+ *
+ * **Un seul document par `id`**, jamais d'historique : une écriture remplace
+ * le contenu, `version` ne fait que compter. Une suppression **marque** le
+ * document (`deletedAt`) au lieu de l'effacer, pour que l'autre appareil
+ * l'apprenne, et la trace s'efface d'elle-même après
+ * `STRATEGY_TRACE_RETENTION_DAYS` (décidé le 2026-12-01).
  * ============================================================================
  */
 
@@ -81,6 +96,12 @@ export interface StrategyLibraryRecord extends StrategyLibraryDocument {
  * document que le compte n'a jamais rangé. Toute autre valeur que la version
  * réelle fait refuser l'écriture (`STALE_VERSION`), création comprise — deux
  * appareils qui créent le même `id` ne s'écrasent pas.
+ *
+ * Écrire sur une trace, à sa version, fait revivre le document : `deletedAt`
+ * repasse à `null`, et la version croît comme pour toute écriture.
+ *
+ * `document.id` doit être l'`id` du chemin (`ID_MISMATCH` sinon) : un corps
+ * envoyé à la mauvaise adresse rangerait un document sous un autre nom.
  */
 export interface StrategyLibraryWrite {
   document: StrategyLibraryDocument;
@@ -113,6 +134,28 @@ export type StrategyLibraryErrorBody =
   | StrategyLibraryConflict
   | StrategyLibraryRejection
   | StrategyLibraryFull;
+
+/**
+ * La suppression, `DELETE /strategies/:id?expectedVersion=n` (n ≥ 1).
+ *
+ * - le document vivant à la version `n` devient une trace : `deletedAt` daté,
+ *   **contenu gardé**, version `n + 1` ; la réponse est cette trace ;
+ * - une trace à la version `n` est rendue telle quelle, sans nouvelle
+ *   version : supprimer deux fois ne change rien, et un appareil qui rejoue
+ *   sa suppression après une coupure ne fait pas monter la version ;
+ * - toute autre version, ou un `id` que le compte n'a pas (jamais rangé, ou
+ *   trace déjà purgée), donne `409 STALE_VERSION` avec `current`.
+ *
+ * Une trace est purgée par le compte `STRATEGY_TRACE_RETENTION_DAYS` jours
+ * après `deletedAt`. Ce n'est pas une perte silencieuse : un appareil resté
+ * hors ligne plus longtemps, qui renverrait le document à la version qu'il
+ * connaît, reçoit `409 STALE_VERSION` avec `current: null`, et l'app le dit
+ * au lieu de le recréer. ⚠️ En revanche, l'app ne peut plus distinguer une
+ * trace purgée d'un document que le compte n'a jamais vu : un document
+ * absent de `GET /strategies` et sans écriture en attente se retire donc en
+ * local, le compte faisant autorité (étape 5c).
+ */
+export const STRATEGY_TRACE_RETENTION_DAYS = 90;
 
 /**
  * Forme courante d'un document. Un document 1 (des règles seules, avant
@@ -155,11 +198,13 @@ export type StrategyLibraryIssueCode =
   | 'INVALID_BLOCK'
   | 'INVALID_SCHEMA_VERSION'
   | 'INVALID_TIMESTAMP'
-  | 'DOCUMENT_TOO_LARGE';
+  | 'DOCUMENT_TOO_LARGE'
+  | 'INVALID_EXPECTED_VERSION'
+  | 'ID_MISMATCH';
 
 export interface StrategyLibraryIssue {
   code: StrategyLibraryIssueCode;
-  /** Le champ concerné (`name`, `block`…), absent pour le document entier. */
+  /** Le champ concerné (`name`, `document.block`…), absent pour le document entier. */
   field?: string;
   message: string;
 }
@@ -279,6 +324,68 @@ export function checkStrategyLibraryDocument(raw: unknown): StrategyLibraryIssue
   }
 
   return issues;
+}
+
+/**
+ * Contrôle le corps de `PUT /strategies/:id` : ses deux champs, la version
+ * attendue (0 pour une création), le document, et que le document va bien à
+ * cet `id`. Les champs du document sont préfixés (`document.name`).
+ */
+export function checkStrategyLibraryWrite(raw: unknown, routeId: string): StrategyLibraryIssue[] {
+  if (!isPlainObject(raw)) {
+    return [{ code: 'NOT_AN_OBJECT', message: 'The request body must be a JSON object.' }];
+  }
+
+  const issues: StrategyLibraryIssue[] = [];
+  for (const field of Object.keys(raw)) {
+    if (field !== 'document' && field !== 'expectedVersion') {
+      issues.push({
+        code: 'UNKNOWN_FIELD',
+        field,
+        message: `Unknown field "${field}": the request body holds only document, expectedVersion.`,
+      });
+    }
+  }
+
+  issues.push(...checkStrategyLibraryExpectedVersion(raw.expectedVersion, 0));
+
+  for (const issue of checkStrategyLibraryDocument(raw.document)) {
+    issues.push({
+      ...issue,
+      field: issue.field === undefined ? 'document' : `document.${issue.field}`,
+    });
+  }
+
+  const documentId = isPlainObject(raw.document) ? raw.document.id : undefined;
+  if (typeof documentId === 'string' && documentId !== routeId) {
+    issues.push({
+      code: 'ID_MISMATCH',
+      field: 'document.id',
+      message: `The document "${documentId}" was sent to the address of "${routeId}".`,
+    });
+  }
+
+  return issues;
+}
+
+/**
+ * Une version attendue : un entier d'au moins `min` — **0** pour `PUT` (un
+ * document jamais rangé), **1** pour `DELETE` (on ne supprime que ce qui a
+ * été rangé). Un nombre seulement : le paramètre de requête de `DELETE` se
+ * convertit avant, par le serveur, en chiffres seulement.
+ */
+export function checkStrategyLibraryExpectedVersion(
+  raw: unknown,
+  min: 0 | 1,
+): StrategyLibraryIssue[] {
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= min) return [];
+  return [
+    {
+      code: 'INVALID_EXPECTED_VERSION',
+      field: 'expectedVersion',
+      message: `expectedVersion must be an integer of at least ${min}: the version of the document the app last read${min === 0 ? ', or 0 for a document never stored' : ''}.`,
+    },
+  ];
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
