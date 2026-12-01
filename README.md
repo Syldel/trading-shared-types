@@ -13,6 +13,7 @@ mobile app. Zero runtime dependencies, zero framework decorators — only `type`
 - `chart.type.ts` — `ChartInterval`, `ReadableChartInterval`, `chartIntervalMap`, `chartIntervalToMinutes`
 - `analysis-candle.type.ts` — `AnalysisCandle`
 - `analysis.type.ts` — contract for `POST /analysis` (`AnalysisRequest`, `AnalysisResponse`, `IndicatorRequest`...)
+- `external-user.interface.ts` — the account as `nest-mongo-user` serves it: `ExternalUser` (`/internal/users`, read by the bot), `AccountProfile` (`/auth/me`, with the `permissions` the account's roles give, since 0.44.0), the `AccountPermission` names and the `PermissionRequiredBody` of a `403`. Roles never leave the server
 - `strategy-library.ts` — contract of the strategy library stored on the account by `nest-mongo-user` (`StrategyLibraryDocument`, `StrategyLibraryRecord`, `StrategyLibraryWrite`, the `409`/`400` bodies, the routes, and `STRATEGY_TRACE_RETENTION_DAYS`, after which a deletion trace is purged), `checkStrategyLibraryDocument`, the shape and size check both the app and the account apply, and `checkStrategyLibraryWrite` / `checkStrategyLibraryExpectedVersion` for the `PUT` body and the `DELETE` version
 
 ## Installing this package

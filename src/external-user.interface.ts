@@ -34,3 +34,51 @@ export interface ExternalUser {
    */
   agent?: ExternalUserAgent;
 }
+
+/**
+ * ============================================================================
+ * 🔑 LES DROITS DU COMPTE (étape 5d, depuis 0.44.0)
+ *
+ * Décidé le 2026-11-23 (`hyperliquid-mobile/docs/strategies/strategy-model.md`,
+ * « Publier : un rôle et des droits ») : `nest-mongo-user` range des **rôles**
+ * sur l'utilisateur, écrits par un script et jamais par une route, et la table
+ * rôle → droits est écrite dans son code. Une route se protège par **droit**.
+ *
+ * Les rôles ne quittent pas le serveur : l'app ne reçoit que les droits
+ * qu'ils donnent, pour n'afficher un geste qu'à bon escient. Le verdict du
+ * serveur fait foi, toujours — il relit les rôles en base à chaque requête
+ * protégée, jamais dans le jeton, que d'autres services savent signer.
+ * ============================================================================
+ */
+
+/**
+ * Les droits que ce contrat nomme. Un type seulement, sans liste en valeur :
+ * l'app demande un droit précis, elle n'énumère pas ce que le serveur sait
+ * accorder.
+ */
+export type AccountPermission = 'strategy:publish' | 'strategy:unpublish';
+
+/**
+ * Le compte tel que `GET /auth/me` le rend à son propriétaire. `/internal/users`
+ * (le bot) rend `ExternalUser`, sans droits : le bot n'en exerce aucun.
+ */
+export interface AccountProfile extends ExternalUser {
+  /**
+   * Les droits que les rôles du compte lui donnent, calculés par le serveur.
+   * `string[]` et non `AccountPermission[]` : un serveur plus récent peut
+   * nommer un droit que ce build ne connaît pas, et le type ne doit pas
+   * promettre le contraire. Un droit inconnu ne s'exerce pas.
+   */
+  permissions: string[];
+}
+
+/**
+ * Le corps du `403` d'une route protégée par un droit que le compte n'a pas.
+ * Il nomme le droit, pour que l'écran dise ce qui manque au lieu d'un refus
+ * anonyme.
+ */
+export interface PermissionRequiredBody {
+  code: 'PERMISSION_REQUIRED';
+  permission: AccountPermission;
+  message: string;
+}
