@@ -16,4 +16,4 @@
  * Voir `docs/trading/mobile-app-integration.md` dans nest-trading-bot.
  * ============================================================================
  */
-export const PACKAGE_VERSION = '0.40.0';
+export const PACKAGE_VERSION = '0.41.0';
