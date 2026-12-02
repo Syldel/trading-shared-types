@@ -1,4 +1,5 @@
 import type { IExchangeStrategy, StrategySideKey } from '../exchange/exchange-config.interface.js';
+import { isPlainObject, isTrimmedText } from './contract-checks.js';
 
 /**
  * ============================================================================
@@ -64,6 +65,29 @@ export interface StrategyLibraryDocument {
   updatedAt: number;
   /** Version de **forme** du document ; à ne pas confondre avec `version`, celle du contenu. */
   schemaVersion: number;
+  /**
+   * Présent sur une copie importée de la marketplace (étape 5e, depuis 0.45.0) : la version
+   * publiée dont elle vient. Absent sur un document écrit ici. Une nouvelle version publiée ne
+   * modifie jamais la copie.
+   */
+  forkedFrom?: StrategyForkOrigin;
+}
+
+/**
+ * La version publiée dont une copie de la bibliothèque est issue
+ * (`strategy-marketplace.ts`).
+ *
+ * `name` et `author` sont ceux de la version importée, gardés pour que la copie dise d'où elle
+ * vient même après que la fiche a été dépubliée, ou republiée sous un autre nom — comme
+ * `PairProvenance.name` pour une paire.
+ */
+export interface StrategyForkOrigin {
+  /** L'identifiant global de la fiche, `pub_` suivi d'un UUID (`PUBLISHED_STRATEGY_ID_PATTERN`). */
+  publishedId: string;
+  /** Le rang de la version publiée dans sa fiche, 1 à la première. */
+  version: number;
+  name: string;
+  author: string;
 }
 
 /**
@@ -196,6 +220,16 @@ export const MAX_STRATEGY_DESCRIPTION_LENGTH = 2_000;
  */
 export const STRATEGY_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 
+/**
+ * L'identifiant d'une fiche de la marketplace : `pub_` et un UUID en minuscules, donné par le
+ * compte à la première publication. Jamais un `_id` Mongo : il doit tenir hors de ce service.
+ */
+export const PUBLISHED_STRATEGY_ID_PATTERN =
+  /^pub_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** Le nom d'un compte tel que `nest-mongo-user` l'accepte à l'inscription, en minuscules. */
+export const MAX_AUTHOR_NAME_LENGTH = 40;
+
 export type StrategyLibraryIssueCode =
   | 'NOT_AN_OBJECT'
   | 'UNKNOWN_FIELD'
@@ -207,6 +241,8 @@ export type StrategyLibraryIssueCode =
   | 'INVALID_TIMESTAMP'
   | 'DOCUMENT_TOO_LARGE'
   | 'INVALID_EXPECTED_VERSION'
+  | 'INVALID_FORKED_FROM'
+  | 'INVALID_VERSION'
   | 'ID_MISMATCH';
 
 export interface StrategyLibraryIssue {
@@ -224,6 +260,7 @@ const DOCUMENT_FIELDS: ReadonlySet<string> = new Set<keyof StrategyLibraryDocume
   'createdAt',
   'updatedAt',
   'schemaVersion',
+  'forkedFrom',
 ]);
 
 /**
@@ -255,7 +292,7 @@ export function checkStrategyLibraryDocument(raw: unknown): StrategyLibraryIssue
     }
   }
 
-  const { id, name, description, block, createdAt, updatedAt, schemaVersion } = raw;
+  const { id, name, description, block, createdAt, updatedAt, schemaVersion, forkedFrom } = raw;
 
   if (typeof id !== 'string' || !STRATEGY_ID_PATTERN.test(id)) {
     issues.push({
@@ -321,6 +358,8 @@ export function checkStrategyLibraryDocument(raw: unknown): StrategyLibraryIssue
       });
     }
   }
+
+  if (forkedFrom !== undefined) issues.push(...checkStrategyForkOrigin(forkedFrom));
 
   const size = JSON.stringify(raw).length;
   if (size > MAX_STRATEGY_DOCUMENT_CHARS) {
@@ -395,6 +434,51 @@ export function checkStrategyLibraryExpectedVersion(
   ];
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+const FORK_ORIGIN_FIELDS: ReadonlySet<string> = new Set<keyof StrategyForkOrigin>([
+  'publishedId',
+  'version',
+  'name',
+  'author',
+]);
+
+/**
+ * Contrôle `forkedFrom`. Une seule anomalie pour tout le champ, qui nomme ce qui ne va pas :
+ * c'est l'app qui l'écrit à l'import, jamais l'utilisateur. Un sous-champ inconnu est refusé,
+ * comme un champ inconnu du document.
+ */
+function checkStrategyForkOrigin(raw: unknown): StrategyLibraryIssue[] {
+  const problems: string[] = [];
+  if (!isPlainObject(raw)) {
+    problems.push('it must be a JSON object');
+  } else {
+    const unknown = Object.keys(raw).filter((field) => !FORK_ORIGIN_FIELDS.has(field));
+    if (unknown.length > 0) problems.push(`unknown fields ${unknown.join(', ')}`);
+    if (
+      typeof raw.publishedId !== 'string' ||
+      !PUBLISHED_STRATEGY_ID_PATTERN.test(raw.publishedId)
+    ) {
+      problems.push('publishedId must be "pub_" followed by a lowercase UUID');
+    }
+    if (typeof raw.version !== 'number' || !Number.isSafeInteger(raw.version) || raw.version < 1) {
+      problems.push('version must be an integer of at least 1');
+    }
+    if (!isTrimmedText(raw.name, MAX_STRATEGY_NAME_LENGTH)) {
+      problems.push(
+        `name must be a trimmed, non-empty text of at most ${MAX_STRATEGY_NAME_LENGTH} characters`,
+      );
+    }
+    if (!isTrimmedText(raw.author, MAX_AUTHOR_NAME_LENGTH)) {
+      problems.push(
+        `author must be a trimmed, non-empty text of at most ${MAX_AUTHOR_NAME_LENGTH} characters`,
+      );
+    }
+  }
+  if (problems.length === 0) return [];
+  return [
+    {
+      code: 'INVALID_FORKED_FROM',
+      field: 'forkedFrom',
+      message: `forkedFrom names the published version a copy comes from: ${problems.join('; ')}.`,
+    },
+  ];
 }

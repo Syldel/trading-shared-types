@@ -22,6 +22,7 @@ export * from './strategies/price-bounds.js';
 export * from './strategies/rule-builder-grammar.js';
 export * from './strategies/strategy-engine.type.js';
 export * from './strategies/strategy-library.js';
+export * from './strategies/strategy-marketplace.js';
 export * from './strategies/strategy-lookback.js';
 export * from './strategies/strategy-tree-walk.js';
 export * from './strategies/strategy-validation.js';

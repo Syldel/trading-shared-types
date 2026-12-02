@@ -142,6 +142,51 @@ describe('checkStrategyLibraryDocument', () => {
     ]);
   });
 
+  describe('the published version a copy comes from (forkedFrom)', () => {
+    const FORKED_FROM = {
+      publishedId: 'pub_5b0e7c1a-2f3d-4e8b-9a6c-1d2e3f4a5b6c',
+      version: 2,
+      name: 'Basic HMA 9X21',
+      author: 'rabby_01',
+    };
+
+    it('accepts a copy imported from the marketplace', () => {
+      expect(codesOf({ ...DOCUMENT, forkedFrom: FORKED_FROM })).toEqual([]);
+    });
+
+    it.each([
+      ['not an object', 'pub_x'],
+      ['without its name', { ...FORKED_FROM, name: undefined }],
+      ['with an untrimmed author', { ...FORKED_FROM, author: ' rabby_01' }],
+      ['at version 0', { ...FORKED_FROM, version: 0 }],
+      ['at a fractional version', { ...FORKED_FROM, version: 1.5 }],
+      // L'id d'un document de la bibliothèque n'est pas celui d'une fiche publiée.
+      [
+        'naming a library id',
+        { ...FORKED_FROM, publishedId: 'st_c0db1eb1-ee7a-4a02-9bdd-a3dbada738f0' },
+      ],
+      [
+        'with an uppercase UUID',
+        { ...FORKED_FROM, publishedId: 'pub_5B0E7C1A-2F3D-4E8B-9A6C-1D2E3F4A5B6C' },
+      ],
+      ['with an unknown field', { ...FORKED_FROM, url: 'https://example.com' }],
+    ])('refuses a forkedFrom %s, as one issue', (_label, forkedFrom) => {
+      expect(checkStrategyLibraryDocument({ ...DOCUMENT, forkedFrom })).toEqual([
+        expect.objectContaining({ code: 'INVALID_FORKED_FROM', field: 'forkedFrom' }),
+      ]);
+    });
+
+    it('names every problem of a forkedFrom in its message', () => {
+      const [issue] = checkStrategyLibraryDocument({
+        ...DOCUMENT,
+        forkedFrom: { ...FORKED_FROM, version: 0, url: 'x' },
+      });
+
+      expect(issue?.message).toContain('unknown fields url');
+      expect(issue?.message).toContain('version must be an integer of at least 1');
+    });
+  });
+
   describe('the size of a document', () => {
     /** Un document dont le JSON fait exactement `size` caractères, rempli par son bloc. */
     function documentOfSize(size: number): unknown {
