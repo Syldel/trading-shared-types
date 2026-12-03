@@ -1,5 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 import {
+  checkForkedFromChange,
   checkStrategyLibraryDocument,
   checkStrategyLibraryExpectedVersion,
   checkStrategyLibraryWrite,
@@ -296,5 +297,60 @@ describe('checkStrategyLibraryExpectedVersion', () => {
 
   it('accepts version 1 for a deletion', () => {
     expect(checkStrategyLibraryExpectedVersion(1, 1)).toEqual([]);
+  });
+});
+
+/**
+ * L'immuabilité de `forkedFrom` à un remplacement (0.46.0). Mesuré le 2026-12-02 : une app qui
+ * ne connaissait pas le champ renvoyait la copie sans lui, et elle perdait son origine.
+ */
+describe('checkForkedFromChange', () => {
+  const ORIGIN = {
+    publishedId: 'pub_5b0e7c1a-2f3d-4e8b-9a6c-1d2e3f4a5b6c',
+    version: 2,
+    name: 'Basic HMA 9X21',
+    author: 'rabby_01',
+  };
+  const codes = (stored: typeof ORIGIN | undefined, sent: typeof ORIGIN | undefined) =>
+    checkForkedFromChange(stored, sent).map((issue) => `${issue.code}:${issue.field}`);
+
+  // Une app plus ancienne ne le connaît pas : le compte garde le sien.
+  it('lets a write without it through, whatever the account holds', () => {
+    expect(codes(ORIGIN, undefined)).toEqual([]);
+    expect(codes(undefined, undefined)).toEqual([]);
+  });
+
+  it('lets the same origin through, whatever the order of its keys', () => {
+    const reordered = {
+      author: ORIGIN.author,
+      name: ORIGIN.name,
+      version: ORIGIN.version,
+      publishedId: ORIGIN.publishedId,
+    };
+
+    expect(codes(ORIGIN, reordered)).toEqual([]);
+  });
+
+  it.each([
+    ['another listing', { publishedId: 'pub_00000000-0000-4000-8000-000000000000' }],
+    ['another version', { version: 3 }],
+    ['another name', { name: 'Renamed' }],
+    ['another author', { author: 'someone' }],
+  ])('refuses %s', (_label, change) => {
+    expect(codes(ORIGIN, { ...ORIGIN, ...change })).toEqual([
+      'FORKED_FROM_IMMUTABLE:document.forkedFrom',
+    ]);
+  });
+
+  it('refuses an origin added to a document stored without one', () => {
+    expect(codes(undefined, ORIGIN)).toEqual(['FORKED_FROM_IMMUTABLE:document.forkedFrom']);
+  });
+
+  it('names the origin the account holds when a change is refused', () => {
+    const [issue] = checkForkedFromChange(ORIGIN, { ...ORIGIN, version: 3 });
+
+    expect(issue?.message).toBe(
+      'The origin of a copy never changes: this document comes from pub_5b0e7c1a-2f3d-4e8b-9a6c-1d2e3f4a5b6c version 2 ("Basic HMA 9X21" by rabby_01).',
+    );
   });
 });

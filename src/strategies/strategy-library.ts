@@ -69,6 +69,9 @@ export interface StrategyLibraryDocument {
    * Présent sur une copie importée de la marketplace (étape 5e, depuis 0.45.0) : la version
    * publiée dont elle vient. Absent sur un document écrit ici. Une nouvelle version publiée ne
    * modifie jamais la copie.
+   *
+   * **Immuable depuis 0.46.0** : posé à la création seulement, jamais changé ni retiré ensuite
+   * (voir `StrategyLibraryWrite`).
    */
   forkedFrom?: StrategyForkOrigin;
 }
@@ -126,6 +129,24 @@ export interface StrategyLibraryRecord extends StrategyLibraryDocument {
  *
  * `document.id` doit être l'`id` du chemin (`ID_MISMATCH` sinon) : un corps
  * envoyé à la mauvaise adresse rangerait un document sous un autre nom.
+ *
+ * Le document entier remplace le précédent — une `description` absente est
+ * retirée —, **sauf `forkedFrom`, immuable** (depuis 0.46.0, sur le modèle du
+ * champ `IMMUTABLE` d'AIP-203) :
+ *
+ * - il ne se pose qu'à la **création** (`expectedVersion` 0) ;
+ * - absent d'un remplacement, le compte **garde** celui qu'il range ;
+ * - identique, l'écriture passe ;
+ * - différent, ou ajouté à un document qui n'en a pas : `400
+ *   INVALID_STRATEGY_DOCUMENT` avec l'anomalie `FORKED_FROM_IMMUTABLE`, et rien
+ *   n'est écrit.
+ *
+ * Pourquoi : un remplacement complet efface ce qu'un client ne connaît pas
+ * (AIP-134 en fait l'argument contre `PUT`). Mesuré le 2026-12-02 : l'app,
+ * dont le modèle n'avait pas `forkedFrom`, renvoyait une copie renommée sans
+ * lui, et le compte la rangeait sans origine. Un build ancien de l'app — celui
+ * d'un téléphone — ne le portera jamais ; seul le compte peut le protéger.
+ * L'origine d'une copie est un fait : aucun client n'a à la changer.
  */
 export interface StrategyLibraryWrite {
   document: StrategyLibraryDocument;
@@ -242,6 +263,7 @@ export type StrategyLibraryIssueCode =
   | 'DOCUMENT_TOO_LARGE'
   | 'INVALID_EXPECTED_VERSION'
   | 'INVALID_FORKED_FROM'
+  | 'FORKED_FROM_IMMUTABLE'
   | 'INVALID_VERSION'
   | 'ID_MISMATCH';
 
@@ -432,6 +454,49 @@ export function checkStrategyLibraryExpectedVersion(
       message: `expectedVersion must be an integer of at least ${min}: the version of the document the app last read${min === 0 ? ', or 0 for a document never stored' : ''}.`,
     },
   ];
+}
+
+/**
+ * Contrôle `forkedFrom` d'un **remplacement** contre celui que le compte range (`stored`,
+ * `undefined` s'il n'en range pas) : l'immuabilité décrite par `StrategyLibraryWrite`. Une
+ * création n'y passe pas — c'est là qu'il se pose.
+ *
+ * Absent du corps, il n'est pas comparé : le compte garde le sien. Partagé pour que l'app sache,
+ * avant d'envoyer, qu'une écriture serait refusée.
+ */
+export function checkForkedFromChange(
+  stored: StrategyForkOrigin | undefined,
+  sent: StrategyForkOrigin | undefined,
+): StrategyLibraryIssue[] {
+  if (sent === undefined) return [];
+  if (stored === undefined) {
+    return [
+      {
+        code: 'FORKED_FROM_IMMUTABLE',
+        field: 'document.forkedFrom',
+        message:
+          'The origin of a copy is set when the copy is created: this document was stored without one, and none can be added.',
+      },
+    ];
+  }
+  if (sameForkOrigin(stored, sent)) return [];
+  return [
+    {
+      code: 'FORKED_FROM_IMMUTABLE',
+      field: 'document.forkedFrom',
+      message: `The origin of a copy never changes: this document comes from ${stored.publishedId} version ${stored.version} ("${stored.name}" by ${stored.author}).`,
+    },
+  ];
+}
+
+/** Champ par champ : l'ordre des clés d'un objet relu de la base n'est pas celui de l'app. */
+function sameForkOrigin(a: StrategyForkOrigin, b: StrategyForkOrigin): boolean {
+  return (
+    a.publishedId === b.publishedId &&
+    a.version === b.version &&
+    a.name === b.name &&
+    a.author === b.author
+  );
 }
 
 const FORK_ORIGIN_FIELDS: ReadonlySet<string> = new Set<keyof StrategyForkOrigin>([
