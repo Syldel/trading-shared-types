@@ -39,9 +39,16 @@ import {
  * | `GET /marketplace`                 | —                    | → `PublishedStrategy[]`, la dernière version de chaque fiche publiée |
  * | `POST /marketplace`                | `strategy:publish`   | `MarketplacePublish` → `PublishedStrategy`            |
  * | `DELETE /marketplace/:publishedId` | `strategy:unpublish` | → `PublishedStrategy`, la dernière version, dépubliée |
+ * | `POST /marketplace/:publishedId/import` | —               | `MarketplaceImport` → `StrategyLibraryRecord`, la copie |
  *
- * Importer n'est pas une route : l'app crée un document de sa bibliothèque,
- * avec `forkedFrom` (`StrategyForkOrigin`), et le synchronise comme les autres.
+ * **Importer, c'est le compte qui copie** (depuis 0.47.0) : la requête nomme
+ * la fiche et la version que l'app montre, et le compte range dans la
+ * bibliothèque de l'importateur une copie du contenu publié, avec l'origine
+ * (`forkedFrom`) qu'il pose lui-même. Il publie ce qu'il range ; il importe ce
+ * qu'il publie. Décidé le 2026-12-03, en revenant sur 5e1, où l'app créait la
+ * copie et déclarait son origine : le compte l'acceptait sans la vérifier, et
+ * une origine fausse fausserait la base dont une copie part
+ * (`StrategyLibraryWrite`).
  * ============================================================================
  */
 
@@ -127,7 +134,62 @@ export interface UnknownPublishedStrategy {
 export type MarketplaceErrorBody =
   | MarketplaceRejection
   | MarketplacePublishConflict
-  | UnknownPublishedStrategy;
+  | UnknownPublishedStrategy
+  | MarketplaceImportRejection
+  | StalePublishedVersion;
+
+/** Le corps de `POST /marketplace/:publishedId/import`. */
+export interface MarketplaceImport {
+  /**
+   * L'`id` que prend la copie dans la bibliothèque, tiré par l'app (`STRATEGY_ID_PATTERN`). C'est
+   * aussi la clé d'idempotence : la même requête renvoyée après une coupure rend la copie déjà
+   * faite au lieu d'en ranger une seconde.
+   */
+  id: string;
+  /**
+   * La version publiée que l'app montre. Le compte la copie si c'est toujours la dernière de la
+   * fiche, et refuse sinon (`409 STALE_PUBLISHED_VERSION`) : l'utilisateur importe ce qu'il a vu,
+   * ou apprend que la fiche a changé.
+   */
+  version: number;
+}
+
+/**
+ * `POST /marketplace/:publishedId/import` range une copie de la **dernière version** d'une fiche
+ * publiée dans la bibliothèque du compte qui importe, et rend `201` avec cette copie, version 1 :
+ * le nom, la description, le bloc et la forme de la version publiée, `createdAt` et `updatedAt` à
+ * l'heure du compte, et `forkedFrom` posé par lui. Aucun droit n'est exigé : tout compte connecté
+ * lit la marketplace, et peut en importer.
+ *
+ * Rejouée — le compte range déjà sous cet `id` une copie vivante de cette version de cette
+ * fiche —, la requête rend `200` et la copie telle qu'il la range, modifiée depuis comprise. Ce
+ * cas est jugé en premier : une requête rejouée reçoit la même réponse même si la fiche a bougé
+ * entre-temps.
+ *
+ * Refus, sans rien ranger :
+ *
+ * - `400 INVALID_IMPORT_REQUEST` (`MarketplaceImportRejection`) : le corps ne passe pas
+ *   `checkMarketplaceImport` ;
+ * - `404 UNKNOWN_PUBLISHED_STRATEGY` : aucune fiche sous cet identifiant, ou une fiche dépubliée ;
+ * - `409 STALE_PUBLISHED_VERSION` (`StalePublishedVersion`) : la dernière version de la fiche
+ *   n'est pas celle demandée ; `current` est celle que la marketplace montre ;
+ * - `409 STALE_VERSION` (`StrategyLibraryConflict`) : le compte range déjà autre chose sous cet
+ *   `id` — un autre document, une copie d'une autre version, une trace de suppression ; `current`
+ *   dit quoi ;
+ * - `409 STRATEGY_LIBRARY_FULL` (`StrategyLibraryFull`).
+ */
+export interface MarketplaceImportRejection {
+  code: 'INVALID_IMPORT_REQUEST';
+  message: string;
+  issues: StrategyLibraryIssue[];
+}
+
+export interface StalePublishedVersion {
+  code: 'STALE_PUBLISHED_VERSION';
+  message: string;
+  /** La dernière version de la fiche, celle que `GET /marketplace` montre maintenant. */
+  current: PublishedStrategy;
+}
 
 const PUBLISH_FIELDS: ReadonlySet<string> = new Set<keyof MarketplacePublish>([
   'strategyId',
@@ -177,6 +239,47 @@ export function checkMarketplacePublish(raw: unknown): StrategyLibraryIssue[] {
       code: 'INVALID_DESCRIPTION',
       field: 'description',
       message: `A published strategy needs a description: a trimmed, non-empty text of at most ${MAX_STRATEGY_DESCRIPTION_LENGTH} characters.`,
+    });
+  }
+  return issues;
+}
+
+const IMPORT_FIELDS: ReadonlySet<string> = new Set<keyof MarketplaceImport>(['id', 'version']);
+
+/**
+ * Contrôle le corps de `POST /marketplace/:publishedId/import`. Le contenu de la copie n'en fait
+ * pas partie : le compte copie ce qu'il publie.
+ */
+export function checkMarketplaceImport(raw: unknown): StrategyLibraryIssue[] {
+  if (!isPlainObject(raw)) {
+    return [{ code: 'NOT_AN_OBJECT', message: 'The request body must be a JSON object.' }];
+  }
+
+  const issues: StrategyLibraryIssue[] = [];
+  for (const field of Object.keys(raw)) {
+    if (!IMPORT_FIELDS.has(field)) {
+      issues.push({
+        code: 'UNKNOWN_FIELD',
+        field,
+        message: `Unknown field "${field}": the request body holds only ${[...IMPORT_FIELDS].join(', ')}.`,
+      });
+    }
+  }
+
+  const { id, version } = raw;
+  if (typeof id !== 'string' || !STRATEGY_ID_PATTERN.test(id)) {
+    issues.push({
+      code: 'INVALID_ID',
+      field: 'id',
+      message:
+        'id must be the id the copy takes in the library: 1 to 80 letters, digits, "_" or "-".',
+    });
+  }
+  if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) {
+    issues.push({
+      code: 'INVALID_VERSION',
+      field: 'version',
+      message: 'version must be an integer of at least 1: the published version the app shows.',
     });
   }
   return issues;

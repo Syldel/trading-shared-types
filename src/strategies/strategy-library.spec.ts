@@ -285,6 +285,49 @@ describe('checkStrategyLibraryWrite', () => {
       'NOT_AN_OBJECT',
     ]);
   });
+
+  describe('the origin of a copy, which only the account sets (0.47.0)', () => {
+    const ORIGIN = {
+      publishedId: 'pub_5b0e7c1a-2f3d-4e8b-9a6c-1d2e3f4a5b6c',
+      version: 2,
+      name: 'Basic HMA 9X21',
+      author: 'rabby_01',
+    };
+
+    // Mesuré le 2026-12-03 : un compte qui prenait l'origine du client rangeait celle d'une fiche
+    // dépubliée. Une copie naît de l'import, où le compte la pose lui-même.
+    it('refuses an origin in a new document', () => {
+      const issues = write({ document: { ...DOCUMENT, forkedFrom: ORIGIN }, expectedVersion: 0 });
+
+      expect(issues).toEqual([
+        expect.objectContaining({
+          code: 'FORKED_FROM_SET_BY_ACCOUNT',
+          field: 'document.forkedFrom',
+        }),
+      ]);
+      expect(issues[0]?.message).toContain('POST /marketplace/:publishedId/import');
+    });
+
+    // Un client relit le document et le renvoie tel quel : il ne reçoit jamais d'erreur pour ça.
+    // L'égalité avec l'origine rangée, elle, se juge contre le compte (`checkForkedFromChange`).
+    it('lets a replace carry the origin it read', () => {
+      expect(write({ document: { ...DOCUMENT, forkedFrom: ORIGIN }, expectedVersion: 3 })).toEqual(
+        [],
+      );
+    });
+
+    it('names both problems of a malformed origin in a new document', () => {
+      const issues = write({
+        document: { ...DOCUMENT, forkedFrom: { ...ORIGIN, version: 0 } },
+        expectedVersion: 0,
+      });
+
+      expect(issues.map((issue) => issue.code).sort()).toEqual([
+        'FORKED_FROM_SET_BY_ACCOUNT',
+        'INVALID_FORKED_FROM',
+      ]);
+    });
+  });
 });
 
 describe('checkStrategyLibraryExpectedVersion', () => {
@@ -301,8 +344,9 @@ describe('checkStrategyLibraryExpectedVersion', () => {
 });
 
 /**
- * L'immuabilité de `forkedFrom` à un remplacement (0.46.0). Mesuré le 2026-12-02 : une app qui
- * ne connaissait pas le champ renvoyait la copie sans lui, et elle perdait son origine.
+ * `forkedFrom` à un remplacement : gardé quand il manque (0.46.0), écrit par le compte seul
+ * (0.47.0). Mesuré le 2026-12-02 : une app qui ne connaissait pas le champ renvoyait la copie sans
+ * lui, et elle perdait son origine.
  */
 describe('checkForkedFromChange', () => {
   const ORIGIN = {
@@ -338,19 +382,19 @@ describe('checkForkedFromChange', () => {
     ['another author', { author: 'someone' }],
   ])('refuses %s', (_label, change) => {
     expect(codes(ORIGIN, { ...ORIGIN, ...change })).toEqual([
-      'FORKED_FROM_IMMUTABLE:document.forkedFrom',
+      'FORKED_FROM_SET_BY_ACCOUNT:document.forkedFrom',
     ]);
   });
 
   it('refuses an origin added to a document stored without one', () => {
-    expect(codes(undefined, ORIGIN)).toEqual(['FORKED_FROM_IMMUTABLE:document.forkedFrom']);
+    expect(codes(undefined, ORIGIN)).toEqual(['FORKED_FROM_SET_BY_ACCOUNT:document.forkedFrom']);
   });
 
   it('names the origin the account holds when a change is refused', () => {
     const [issue] = checkForkedFromChange(ORIGIN, { ...ORIGIN, version: 3 });
 
     expect(issue?.message).toBe(
-      'The origin of a copy never changes: this document comes from pub_5b0e7c1a-2f3d-4e8b-9a6c-1d2e3f4a5b6c version 2 ("Basic HMA 9X21" by rabby_01).',
+      'The origin of a copy is set by the account only: this document rests on pub_5b0e7c1a-2f3d-4e8b-9a6c-1d2e3f4a5b6c version 2 ("Basic HMA 9X21" by rabby_01).',
     );
   });
 });

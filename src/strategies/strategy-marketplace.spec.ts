@@ -1,7 +1,9 @@
 import { describe, expect, it } from '@jest/globals';
 import {
+  checkMarketplaceImport,
   checkMarketplacePublish,
   isPublishedStrategyId,
+  type MarketplaceImport,
   type MarketplacePublish,
 } from './strategy-marketplace.js';
 import {
@@ -71,6 +73,51 @@ describe('checkMarketplacePublish', () => {
     expect(
       codesOf({ ...PUBLISH, description: 'a'.repeat(MAX_STRATEGY_DESCRIPTION_LENGTH) }),
     ).toEqual([]);
+  });
+});
+
+/** Ce que le compte accepte comme demande d'import : l'`id` de la copie et la version vue. */
+describe('checkMarketplaceImport', () => {
+  const IMPORT: MarketplaceImport = { id: 'st_7f3c2a10-5d6e-4b8f-9a01-23456789abcd', version: 2 };
+  const importCodes = (raw: unknown): StrategyLibraryIssueCode[] =>
+    checkMarketplaceImport(raw).map((issue) => issue.code);
+
+  it('accepts the id of the copy and the published version the app shows', () => {
+    expect(checkMarketplaceImport(IMPORT)).toEqual([]);
+  });
+
+  it('refuses what is not an object', () => {
+    expect(importCodes(null)).toEqual(['NOT_AN_OBJECT']);
+    expect(importCodes([IMPORT])).toEqual(['NOT_AN_OBJECT']);
+  });
+
+  // Le compte copie ce qu'il publie et pose l'origine : le corps n'apporte ni l'un ni l'autre.
+  it.each(['block', 'name', 'forkedFrom'])('refuses a body that carries %s', (field) => {
+    expect(checkMarketplaceImport({ ...IMPORT, [field]: {} })).toEqual([
+      expect.objectContaining({ code: 'UNKNOWN_FIELD', field }),
+    ]);
+  });
+
+  it.each([
+    ['no id', undefined],
+    ['an empty id', ''],
+    ['an id with a space', 'st 1'],
+    ['an id of 81 characters', 'a'.repeat(81)],
+  ])('refuses %s', (_label, id) => {
+    expect(checkMarketplaceImport({ ...IMPORT, id })).toEqual([
+      expect.objectContaining({ code: 'INVALID_ID', field: 'id' }),
+    ]);
+  });
+
+  it.each([
+    ['version 0', 0],
+    ['a fractional version', 1.5],
+    ['a version as text', '2'],
+    ['no version', undefined],
+  ])('refuses %s', (_label, version) => {
+    expect(checkMarketplaceImport({ ...IMPORT, version })).toEqual([
+      expect.objectContaining({ code: 'INVALID_VERSION', field: 'version' }),
+    ]);
   });
 });
 
