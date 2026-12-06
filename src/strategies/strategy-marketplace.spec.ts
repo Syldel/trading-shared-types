@@ -2,14 +2,12 @@ import { describe, expect, it } from '@jest/globals';
 import {
   checkMarketplaceImport,
   checkMarketplacePublish,
+  hasPublishableDescription,
   isPublishedStrategyId,
   type MarketplaceImport,
   type MarketplacePublish,
 } from './strategy-marketplace.js';
-import {
-  MAX_STRATEGY_DESCRIPTION_LENGTH,
-  type StrategyLibraryIssueCode,
-} from './strategy-library.js';
+import type { StrategyLibraryIssueCode } from './strategy-library.js';
 
 /**
  * Ce que le compte accepte comme demande de publication. Le contenu publié n'en fait pas partie :
@@ -18,14 +16,13 @@ import {
 const PUBLISH: MarketplacePublish = {
   strategyId: 'st_c0db1eb1-ee7a-4a02-9bdd-a3dbada738f0',
   version: 3,
-  description: 'Long when the HMA 9 crosses above the HMA 21.',
 };
 
 const codesOf = (raw: unknown): StrategyLibraryIssueCode[] =>
   checkMarketplacePublish(raw).map((issue) => issue.code);
 
 describe('checkMarketplacePublish', () => {
-  it('accepts a document, its version on the account and a description', () => {
+  it('accepts a document and its version on the account', () => {
     expect(checkMarketplacePublish(PUBLISH)).toEqual([]);
   });
 
@@ -35,10 +32,16 @@ describe('checkMarketplacePublish', () => {
   });
 
   // Le contenu publié est celui que le compte range, jamais celui de la requête.
-  it('refuses a body that carries the content to publish', () => {
-    const issues = checkMarketplacePublish({ ...PUBLISH, block: {} });
+  // La description en fait partie depuis 0.48.0 : une app plus ancienne, qui l'envoie encore, est
+  // refusée au lieu de voir son texte ignoré.
+  it.each([
+    ['block', {}],
+    ['name', 'Basic HMA 9X21'],
+    ['description', 'Long when the HMA 9 crosses above the HMA 21.'],
+  ])('refuses a body that carries the %s to publish', (field, value) => {
+    const issues = checkMarketplacePublish({ ...PUBLISH, [field]: value });
 
-    expect(issues).toEqual([expect.objectContaining({ code: 'UNKNOWN_FIELD', field: 'block' })]);
+    expect(issues).toEqual([expect.objectContaining({ code: 'UNKNOWN_FIELD', field })]);
   });
 
   it.each([
@@ -57,22 +60,25 @@ describe('checkMarketplacePublish', () => {
   ])('refuses a version %s', (_label, version) => {
     expect(codesOf({ ...PUBLISH, version })).toEqual(['INVALID_VERSION']);
   });
+});
 
-  // Facultative dans la bibliothèque, obligatoire à la publication.
-  it.each([
-    ['missing', undefined],
-    ['empty', ''],
-    ['blank', '   '],
-    ['untrimmed', ' Crosses'],
-    ['too long', 'a'.repeat(MAX_STRATEGY_DESCRIPTION_LENGTH + 1)],
-  ])('refuses a description %s', (_label, description) => {
-    expect(codesOf({ ...PUBLISH, description })).toEqual(['INVALID_DESCRIPTION']);
+/** Facultative dans la bibliothèque, obligatoire à la publication. */
+describe('hasPublishableDescription', () => {
+  it('accepts a document that says what the strategy does', () => {
+    expect(hasPublishableDescription({ description: 'Buys a breakout.' })).toBe(true);
   });
 
-  it('accepts a description at its maximum length', () => {
-    expect(
-      codesOf({ ...PUBLISH, description: 'a'.repeat(MAX_STRATEGY_DESCRIPTION_LENGTH) }),
-    ).toEqual([]);
+  it.each([
+    ['no description', {}],
+    ['an empty description', { description: '' }],
+    ['a description made of spaces and line breaks', { description: ' \n ' }],
+  ])('refuses a document with %s', (_label, document) => {
+    expect(hasPublishableDescription(document)).toBe(false);
+  });
+
+  // La bibliothèque l'accepte, et le compte publie ce qu'il range : rien à refuser ni à réécrire.
+  it('accepts a description with spaces around it', () => {
+    expect(hasPublishableDescription({ description: ' Buys a breakout.\n' })).toBe(true);
   });
 });
 

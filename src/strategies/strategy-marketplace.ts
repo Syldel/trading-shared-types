@@ -1,9 +1,9 @@
-import { isPlainObject, isTrimmedText } from './contract-checks.js';
+import { isPlainObject } from './contract-checks.js';
 import {
-  MAX_STRATEGY_DESCRIPTION_LENGTH,
   PUBLISHED_STRATEGY_ID_PATTERN,
   STRATEGY_ID_PATTERN,
   type StrategyBlock,
+  type StrategyLibraryDocument,
   type StrategyLibraryIssue,
 } from './strategy-library.js';
 
@@ -19,7 +19,10 @@ import {
  *   toucher à ce qui est publié ;
  * - **le compte publie ce qu'il range, pas ce que l'app envoie** : la requête
  *   nomme un document et sa version, et le compte copie le contenu qu'il tient
- *   à cette version — ou refuse si ce n'est plus la sienne ;
+ *   à cette version — ou refuse si ce n'est plus la sienne. **La description
+ *   comprise** (depuis 0.48.0) : jusque-là la requête portait la sienne, deux
+ *   sources pour un même texte, et une publication rejouée avec une autre
+ *   description rendait l'ancienne sans le dire ;
  * - **une fiche par document source**, sous un identifiant global `pub_…`,
  *   avec ses versions publiées numérotées 1, 2, 3. La marketplace montre la
  *   dernière ;
@@ -60,7 +63,7 @@ export interface PublishedStrategy {
   version: number;
   /** Le nom du document au moment de publier. */
   name: string;
-  /** Écrite au moment de publier, obligatoire. */
+  /** Celle du document au moment de publier, jamais vide (`hasPublishableDescription`). */
   description: string;
   block: StrategyBlock;
   schemaVersion: number;
@@ -92,7 +95,6 @@ export interface MarketplacePublish {
    * ce contenu-là, ou refuse en `409 STALE_VERSION` s'il en tient un autre.
    */
   version: number;
-  description: string;
 }
 
 /**
@@ -108,6 +110,9 @@ export interface MarketplacePublish {
  * - `403 PERMISSION_REQUIRED` (`PermissionRequiredBody`) : le compte n'a pas `strategy:publish` ;
  * - `409 STALE_VERSION` (`StrategyLibraryConflict`) : le compte n'a pas ce document à cette
  *   version — absent, supprimé, ou modifié depuis ; `current` dit ce qu'il tient ;
+ * - `409 DESCRIPTION_REQUIRED` (`MarketplaceDescriptionRequired`) : le document n'a pas de
+ *   description. La requête est juste, c'est le document qui ne peut pas être publié ainsi :
+ *   l'utilisateur en écrit une, ce qui fait une nouvelle version, et publie celle-là ;
  * - `409 PUBLISH_CONFLICT` (`MarketplacePublishConflict`) : une autre publication du même
  *   document est passée au même instant. Rien n'est publié par cette requête ; la rejouer suffit.
  *
@@ -118,6 +123,12 @@ export interface MarketplaceRejection {
   code: 'INVALID_PUBLISH_REQUEST';
   message: string;
   issues: StrategyLibraryIssue[];
+}
+
+export interface MarketplaceDescriptionRequired {
+  code: 'DESCRIPTION_REQUIRED';
+  message: string;
+  strategyId: string;
 }
 
 export interface MarketplacePublishConflict {
@@ -133,6 +144,7 @@ export interface UnknownPublishedStrategy {
 
 export type MarketplaceErrorBody =
   | MarketplaceRejection
+  | MarketplaceDescriptionRequired
   | MarketplacePublishConflict
   | UnknownPublishedStrategy
   | MarketplaceImportRejection
@@ -194,13 +206,28 @@ export interface StalePublishedVersion {
 const PUBLISH_FIELDS: ReadonlySet<string> = new Set<keyof MarketplacePublish>([
   'strategyId',
   'version',
-  'description',
 ]);
 
 /**
- * Contrôle le corps de `POST /marketplace`. La description est **obligatoire** à la publication,
- * alors qu'elle est facultative dans la bibliothèque : c'est elle qui dit à un autre ce que fait
- * la stratégie.
+ * Un document peut-il être publié tel que décrit ? La description est **obligatoire** à la
+ * publication, alors qu'elle est facultative dans la bibliothèque : c'est elle qui dit à un autre
+ * ce que fait la stratégie.
+ *
+ * Un texte fait d'espaces ne dit rien, et compte comme absent. Un texte entouré d'espaces passe et
+ * se publie à l'identique : le compte ne réécrit rien de ce que l'utilisateur a saisi. Sa longueur
+ * est déjà bornée par la bibliothèque (`checkStrategyLibraryDocument`).
+ *
+ * L'app l'applique avant de proposer de publier, le compte avant de publier.
+ */
+export function hasPublishableDescription<T extends Pick<StrategyLibraryDocument, 'description'>>(
+  document: T,
+): document is T & { description: string } {
+  return document.description !== undefined && document.description.trim() !== '';
+}
+
+/**
+ * Contrôle le corps de `POST /marketplace`. Le contenu publié n'en fait pas partie, description
+ * comprise : le compte copie ce qu'il range à la version nommée.
  */
 export function checkMarketplacePublish(raw: unknown): StrategyLibraryIssue[] {
   if (!isPlainObject(raw)) {
@@ -218,7 +245,7 @@ export function checkMarketplacePublish(raw: unknown): StrategyLibraryIssue[] {
     }
   }
 
-  const { strategyId, version, description } = raw;
+  const { strategyId, version } = raw;
   if (typeof strategyId !== 'string' || !STRATEGY_ID_PATTERN.test(strategyId)) {
     issues.push({
       code: 'INVALID_ID',
@@ -232,13 +259,6 @@ export function checkMarketplacePublish(raw: unknown): StrategyLibraryIssue[] {
       field: 'version',
       message:
         'version must be an integer of at least 1: the version of the document the account holds.',
-    });
-  }
-  if (!isTrimmedText(description, MAX_STRATEGY_DESCRIPTION_LENGTH)) {
-    issues.push({
-      code: 'INVALID_DESCRIPTION',
-      field: 'description',
-      message: `A published strategy needs a description: a trimmed, non-empty text of at most ${MAX_STRATEGY_DESCRIPTION_LENGTH} characters.`,
     });
   }
   return issues;
