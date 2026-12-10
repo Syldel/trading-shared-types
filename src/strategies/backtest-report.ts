@@ -57,8 +57,8 @@ export type BacktestExitReason = (typeof BACKTEST_EXIT_REASONS)[number];
  *
  * **Le rapport ne porte pas la trace** (`RuleTrace`, l'arbre et ses valeurs) : elle pesait de 0,6 à
  * 2,5 Kio par position, pour un écran qui n'en montre que la branche (mesuré le 2026-12-10, +45 % à
- * +95 % sur 1 000 bougies). Un backtest se recalcule : la trace d'un trade se redemandera au bot
- * (étape 3b).
+ * +95 % sur 1 000 bougies). Un backtest se recalcule : la trace d'un trade se redemande au bot
+ * (`POST /analysis/explain`, `TradeExplanation`, depuis 0.52.0).
  */
 export type BacktestEntryCause =
   | { kind: 'signal'; branches: number[] | null }

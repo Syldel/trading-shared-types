@@ -15,6 +15,7 @@ mobile app. Zero runtime dependencies, zero framework decorators — only `type`
 - `analysis.type.ts` — contract for `POST /analysis` (`AnalysisRequest`, `AnalysisResponse`, `IndicatorRequest`...)
 - `backtest-report.ts` — the backtest report the bot builds from its simulation (`buildBacktestReport`, `BacktestReport`, fees, drawdowns, buy and hold), and since 0.50.0 why each position entered and left (`BacktestEntryCause`, `BacktestExitCause`), refused when it does not match `entryKind` or `reason`, and since 0.51.0 the closed trades of each side grouped by that entry cause (`byEntryCause`, `BacktestEntryGroup`)
 - `rule-trace.ts` — since 0.50.0, what each condition of a signal rule was worth at a candle (`RuleTrace`: every branch evaluated, three verdicts, the compared values), the true branches of a top `OR` (`trueBranchesOf`) and the conditions that stopped holding (`ceasedConditions`)
+- `trade-explanation.ts` — since 0.52.0, the contract of `POST /analysis/explain`: the request that produced a backtest report plus the position to explain (`TradeExplanationRequest`), and the traces of its entry and of each exit (`TradeExplanation`)
 - `external-user.interface.ts` — the account as `nest-mongo-user` serves it: `ExternalUser` (`/internal/users`, read by the bot, whose pairs are `BotPair` since 0.49.0), `AccountProfile` (`/auth/me`, no longer an `ExternalUser` since 0.49.0, both share `AccountBase`, with the `permissions` the account's roles give, since 0.44.0), the `AccountPermission` names and the `PermissionRequiredBody` of a `403`. Roles never leave the server
 - `strategy-library.ts` — contract of the strategy library stored on the account by `nest-mongo-user` (`StrategyLibraryDocument`, `StrategyLibraryRecord`, `StrategyLibraryWrite`, the `409`/`400` bodies, the routes, and `STRATEGY_TRACE_RETENTION_DAYS`, after which a deletion trace is purged), `checkStrategyLibraryDocument`, the shape and size check both the app and the account apply, and `checkStrategyLibraryWrite` / `checkStrategyLibraryExpectedVersion` for the `PUT` body and the `DELETE` version, and since 0.45.0 the `forkedFrom` (`StrategyForkOrigin`) of a copy imported from the marketplace, set by the account only since 0.47.0 (`checkForkedFromChange`, and `checkStrategyLibraryWrite` refuses it in a new document: kept when a write omits it, never set or changed by a client)
 - `strategy-marketplace.ts` — contract of the marketplace served by `nest-mongo-user` since 0.45.0 (`PublishedStrategy`, `MarketplacePublish`, the routes, the `400`/`404`/`409` bodies), `checkMarketplacePublish` and `isPublishedStrategyId`, since 0.47.0 the import (`MarketplaceImport`, `checkMarketplaceImport`, `StalePublishedVersion`), and since 0.48.0 the document's own description (`hasPublishableDescription`, `MarketplaceDescriptionRequired`; the body no longer carries one). The account publishes the content it stores at the named version, never a content the app sends; it imports the content it publishes, and sets the copy's origin itself
@@ -141,6 +142,7 @@ git push -u origin main --follow-tags
 ```
 
 What's different from a plain `git init && git add -A && git commit -m "init"`:
+
 - **`-b main`**: doesn't depend on your global Git config's default branch name (`master` vs `main`).
 - **`npm install` before the commit**: generates `package-lock.json`, which must be committed —
   CI's `npm ci` needs it, otherwise the first run fails.
@@ -173,9 +175,9 @@ What's different from a plain `git init && git add -A && git commit -m "init"`:
    npm version minor -m "chore(release): %s"
 ```
 
-   `npm version` updates `package.json`/`package-lock.json`, creates a commit
-   with that message (`%s` is replaced by the new version number), and creates
-   a matching annotated tag (e.g. `v0.2.0`) — no need to run `git tag` separately.
+`npm version` updates `package.json`/`package-lock.json`, creates a commit
+with that message (`%s` is replaced by the new version number), and creates
+a matching annotated tag (e.g. `v0.2.0`) — no need to run `git tag` separately.
 
 5. Push the commit and the tag together:
 
