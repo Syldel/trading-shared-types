@@ -693,6 +693,229 @@ describe('buildBacktestReport — why a position entered and left', () => {
   });
 });
 
+describe('buildBacktestReport — results by entry cause', () => {
+  const branches = (...indices: number[]): BacktestEntryCause => ({
+    kind: 'signal',
+    branches: indices,
+  });
+  const latentNo = (index: number): Partial<SimulatedPosition> => ({
+    entryKind: 'latent',
+    entryCause: { kind: 'latent', index },
+  });
+  /** Un aller-retour d'une bougie, de 100 au prix donné : ses rendements se lisent sans calcul. */
+  const roundTrip = (
+    side: PositionSide,
+    hour: number,
+    exitPrice: number,
+    overrides: Partial<SimulatedPosition> = {},
+  ) => position(side, hour, 100, [leg(hour + 1, exitPrice)], overrides);
+
+  it('splits the trades of each side by the exact combination of branches that entered them', () => {
+    const report = buildReport({
+      positions: [
+        roundTrip('LONG', 1, 110, { entryCause: branches(0) }),
+        roundTrip('LONG', 3, 95, { entryCause: branches(0) }),
+        roundTrip('LONG', 5, 120, { entryCause: branches(2) }),
+      ],
+      candles: candles(100, 110, 100, 95, 100, 120),
+      from: H,
+    });
+
+    expect(report.anomalies).toEqual([]);
+    expect(report.byEntryCause).toEqual([
+      {
+        side: 'LONG',
+        entry: branches(0),
+        trades: 2,
+        wins: 1,
+        losses: 1,
+        breakeven: 0,
+        winRatePercent: 50,
+        realizedNetPercent: 5,
+      },
+      {
+        side: 'LONG',
+        entry: branches(2),
+        trades: 1,
+        wins: 1,
+        losses: 0,
+        breakeven: 0,
+        winRatePercent: 100,
+        realizedNetPercent: 20,
+      },
+    ]);
+  });
+
+  // Créditer le trade à chaque branche le compterait deux fois, et les groupes ne referaient plus
+  // le total de leur côté.
+  it('gives a trade entered by two branches at once its own group, instead of crediting each', () => {
+    const report = buildReport({
+      positions: [
+        roundTrip('LONG', 1, 110, { entryCause: branches(0, 2) }),
+        roundTrip('LONG', 3, 90, { entryCause: branches(0) }),
+      ],
+      candles: candles(100, 110, 100, 90),
+      from: H,
+    });
+
+    expect(report.byEntryCause.map((g) => [g.entry, g.trades])).toEqual([
+      [branches(0), 1],
+      [branches(0, 2), 1],
+    ]);
+  });
+
+  it('adds up, group by group, to the trades, wins and net result of each side', () => {
+    const report = buildReport({
+      positions: [
+        roundTrip('LONG', 1, 110, { entryCause: branches(1) }),
+        roundTrip('SHORT', 3, 90, { entryCause: branches(0) }),
+        roundTrip('LONG', 5, 97, latentNo(1)),
+        roundTrip('SHORT', 7, 100, { entryCause: branches(0) }),
+        roundTrip('LONG', 9, 104, { entryCause: branches(0, 1) }),
+      ],
+      candles: candles(100, 110, 100, 90, 100, 97, 100, 100, 100, 104),
+      from: H,
+      taker: 0.00045,
+      maker: 0.00015,
+    });
+
+    expect(report.anomalies).toEqual([]);
+    for (const side of ['LONG', 'SHORT'] as const) {
+      const groups = report.byEntryCause.filter((g) => g.side === side);
+      const sum = (pick: (g: (typeof groups)[number]) => number) =>
+        groups.reduce((total, g) => total + pick(g), 0);
+      const stats = side === 'LONG' ? report.long : report.short;
+      expect(sum((g) => g.trades)).toBe(stats.trades);
+      expect(sum((g) => g.wins)).toBe(stats.wins);
+      expect(sum((g) => g.losses)).toBe(stats.losses);
+      expect(sum((g) => g.breakeven)).toBe(stats.breakeven);
+      expect(sum((g) => g.realizedNetPercent)).toBeCloseTo(stats.realizedNetPercent, 12);
+    }
+  });
+
+  // Le taux de réussite d'un groupe se lit comme celui de son côté : un trade que les frais
+  // emportent est une perte, même gagnant brut.
+  it('counts a trade that its fees turn into a loss as a loss', () => {
+    const report = buildReport({
+      positions: [roundTrip('LONG', 1, 100.02, { entryCause: branches(0) })],
+      candles: candles(100, 100.02),
+      from: H,
+      taker: 0.00045,
+    });
+
+    expect(report.trades[0]!.grossReturnPercent).toBeGreaterThan(0);
+    expect(report.byEntryCause[0]).toMatchObject({ wins: 0, losses: 1, winRatePercent: 0 });
+  });
+
+  it('counts a trade at exactly zero as neither a win nor a loss', () => {
+    const report = buildReport({
+      positions: [
+        roundTrip('LONG', 1, 100, { entryCause: branches(0) }),
+        roundTrip('LONG', 3, 110, { entryCause: branches(0) }),
+      ],
+      candles: candles(100, 100, 100, 110),
+      from: H,
+    });
+
+    expect(report.byEntryCause[0]).toMatchObject({
+      trades: 2,
+      wins: 1,
+      losses: 0,
+      breakeven: 1,
+      winRatePercent: 50,
+    });
+  });
+
+  it('orders the groups: long before short, signals before latents, combinations as lists', () => {
+    const report = buildReport({
+      positions: [
+        roundTrip('SHORT', 1, 100, { entryCause: branches(0) }),
+        roundTrip('LONG', 3, 100, latentNo(2)),
+        roundTrip('LONG', 5, 100, { entryCause: branches(1) }),
+        roundTrip('LONG', 7, 100, latentNo(0)),
+        roundTrip('LONG', 9, 100, { entryCause: branches(0, 2) }),
+        roundTrip('LONG', 11, 100, { entryCause: branches() }),
+        roundTrip('LONG', 13, 100, { entryCause: branches(0) }),
+        roundTrip('LONG', 15, 100),
+      ],
+      candles: candles(...Array.from({ length: 16 }, () => 100)),
+      from: H,
+    });
+
+    expect(report.anomalies).toEqual([]);
+    expect(report.byEntryCause.map((g) => [g.side, g.entry])).toEqual([
+      ['LONG', SIGNAL_ENTRY],
+      ['LONG', branches()],
+      ['LONG', branches(0)],
+      ['LONG', branches(0, 2)],
+      ['LONG', branches(1)],
+      ['LONG', { kind: 'latent', index: 0 }],
+      ['LONG', { kind: 'latent', index: 2 }],
+      ['SHORT', branches(0)],
+    ]);
+  });
+
+  // Un rendement latent n'est encore ni un gain ni une perte, et une position héritée n'entre dans
+  // aucun chiffre de la fenêtre.
+  it('leaves out open positions and positions entered before the window', () => {
+    const report = buildReport({
+      positions: [
+        roundTrip('LONG', 1, 110, { entryCause: branches(0) }),
+        roundTrip('LONG', 3, 110, { entryCause: branches(0) }),
+        position('LONG', 5, 100, [], { entryCause: branches(1) }),
+      ],
+      candles: candles(100, 110, 100, 110, 100),
+      from: 3 * H,
+    });
+
+    expect(report.byEntryCause).toEqual([
+      expect.objectContaining({ entry: branches(0), trades: 1 }),
+    ]);
+  });
+
+  it('is empty without a closed trade', () => {
+    const report = buildReport({
+      positions: [position('LONG', 1, 100, [], { entryCause: branches(0) })],
+      candles: candles(100, 100),
+      from: H,
+    });
+
+    expect(report.byEntryCause).toEqual([]);
+  });
+
+  // `[2, 0]` et `[0, 2]` feraient deux groupes pour la même combinaison.
+  it.each([
+    [[2, 0], '[2, 0]'],
+    [[1, 1], '[1, 1]'],
+  ])('refuses signal branches %j that are not strictly ascending', (indices, shown) => {
+    const report = buildReport({
+      positions: [roundTrip('LONG', 1, 110, { entryCause: branches(...indices) })],
+      candles: candles(100, 110),
+      from: H,
+    });
+
+    expect(report.anomalies).toEqual([
+      expect.objectContaining({
+        code: 'INVALID_POSITION',
+        message: expect.stringContaining(`branches ${shown} that are not strictly ascending`),
+      }),
+    ]);
+    expect(report.byEntryCause).toEqual([]);
+  });
+
+  it('hands out copies: changing a group does not change the trade it came from', () => {
+    const report = buildReport({
+      positions: [roundTrip('LONG', 1, 110, { entryCause: branches(0) })],
+      candles: candles(100, 110),
+      from: H,
+    });
+
+    (report.byEntryCause[0]!.entry as { branches: number[] }).branches.push(5);
+
+    expect(report.trades[0]!.entryCause).toEqual(branches(0));
+  });
+});
+
 describe('buildBacktestReport — anomalies are listed, never absorbed', () => {
   // La donnée voyage : le type ne garantit rien à l'exécution.
   it('ignores a position it cannot measure, and says why', () => {

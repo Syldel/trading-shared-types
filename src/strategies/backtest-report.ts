@@ -441,6 +441,39 @@ export interface BacktestStats {
 }
 
 /**
+ * Le bilan des trades d'un côté qui sont entrés **pour la même cause**, depuis 0.51.0 (étape 3b-1 de
+ * l'historique des trades) : la même combinaison de branches d'une règle d'entrée, ou le même latent.
+ *
+ * **Une combinaison, pas une branche.** Un trade entré par les branches 1 et 3 à la fois forme son
+ * propre groupe, `[0, 2]`, au lieu d'être crédité à chacune : les groupes d'un côté se partagent ainsi
+ * ses trades sans en compter un deux fois, et leurs sommes refont les chiffres du côté. C'est ce que
+ * donne Freqtrade : son exemple concatène les `enter_tag` des signaux vrais à la même bougie (« so all
+ * signals are kept », `docs/strategy-advanced.md`, « Enter Tag »), et son rapport groupe par tag
+ * (`docs/backtesting.md`, « Enter tag stats table », gains, nuls, pertes et taux de réussite). Lus en
+ * brut le 2026-12-10. Chez lui la concaténation est un choix de l'auteur de la stratégie ; ici,
+ * `trueBranchesOf` la fait toujours.
+ *
+ * Seuls les trades **refermés** y entrent, comme dans `BacktestStats.trades` : un rendement latent
+ * n'est encore ni un gain ni une perte.
+ *
+ * ⚠️ Un groupe de quelques trades ne mesure rien : le taux de réussite d'une branche entrée 4 fois
+ * est du bruit. Le nombre de trades est donné pour que l'écran le dise, pas pour être caché.
+ */
+export interface BacktestEntryGroup {
+  side: PositionSide;
+  /** La cause commune : une `BacktestEntryCause`, branches comprises (`null` sans `OR` en tête). */
+  entry: BacktestEntryCause;
+  trades: number;
+  wins: number;
+  losses: number;
+  breakeven: number;
+  /** Compté net, comme `BacktestStats.winRatePercent`. Jamais `null` : un groupe a au moins un trade. */
+  winRatePercent: number;
+  /** La somme des rendements nets de ces trades, comme `BacktestStats.realizedNetPercent`. */
+  realizedNetPercent: number;
+}
+
+/**
  * Performance cumulée à la clôture d'une bougie : réalisé + latent, **nette**.
  *
  * Nette et non brute, parce que c'est cette courbe qui porte le drawdown : un
@@ -548,6 +581,12 @@ export interface BacktestReport {
    */
   exposurePercent: number;
   trades: BacktestTrade[];
+  /**
+   * Les trades refermés, groupés par côté et par cause d'entrée (voir `BacktestEntryGroup`) : LONG
+   * puis SHORT ; dans un côté, les signaux avant les latents, les combinaisons de branches dans
+   * l'ordre (`null` d'abord, puis `[]`, `[0]`, `[0, 2]`, `[1]`…) et les latents par numéro.
+   */
+  byEntryCause: BacktestEntryGroup[];
   openPositions: BacktestOpenPosition[];
   carriedIn: BacktestCarriedPosition[];
   equity: BacktestEquityPoint[];
@@ -860,11 +899,79 @@ export function buildBacktestReport({
     hold: holdOf(windowCandles, holdPoints),
     exposurePercent: exposureOf(held, windowCandles),
     trades,
+    byEntryCause: entryGroupsOf(trades),
     openPositions,
     carriedIn,
     equity,
     anomalies,
   };
+}
+
+/**
+ * Les trades groupés par côté et par cause d'entrée, dans l'ordre que `BacktestReport.byEntryCause`
+ * promet. La clé compare les branches telles quelles : `acceptPositions` a déjà refusé une liste qui
+ * ne serait pas strictement croissante, sans quoi `[2, 0]` et `[0, 2]` feraient deux groupes.
+ */
+function entryGroupsOf(trades: readonly BacktestTrade[]): BacktestEntryGroup[] {
+  const groups = new Map<
+    string,
+    { side: PositionSide; entry: BacktestEntryCause; net: number[] }
+  >();
+  for (const t of trades) {
+    const key = `${t.side}|${entryCauseKey(t.entryCause)}`;
+    const group = groups.get(key);
+    if (group) group.net.push(t.netReturnPercent);
+    else
+      groups.set(key, {
+        side: t.side,
+        entry: copyEntryCause(t.entryCause),
+        net: [t.netReturnPercent],
+      });
+  }
+  return [...groups.values()]
+    .sort((a, b) => compareEntryGroups(a, b))
+    .map(({ side, entry, net }) => {
+      const wins = net.filter((value) => value > 0).length;
+      const losses = net.filter((value) => value < 0).length;
+      return {
+        side,
+        entry,
+        trades: net.length,
+        wins,
+        losses,
+        breakeven: net.length - wins - losses,
+        winRatePercent: (wins / net.length) * 100,
+        realizedNetPercent: net.reduce((sum, value) => sum + value, 0),
+      };
+    });
+}
+
+function entryCauseKey(cause: BacktestEntryCause): string {
+  if (cause.kind === 'latent') return `latent:${cause.index}`;
+  return cause.branches === null ? 'signal' : `signal:[${cause.branches.join(',')}]`;
+}
+
+function copyEntryCause(cause: BacktestEntryCause): BacktestEntryCause {
+  return cause.kind === 'latent'
+    ? { kind: 'latent', index: cause.index }
+    : { kind: 'signal', branches: cause.branches === null ? null : [...cause.branches] };
+}
+
+function compareEntryGroups(
+  a: { side: PositionSide; entry: BacktestEntryCause },
+  b: { side: PositionSide; entry: BacktestEntryCause },
+): number {
+  if (a.side !== b.side) return a.side === 'LONG' ? -1 : 1;
+  if (a.entry.kind !== b.entry.kind) return a.entry.kind === 'signal' ? -1 : 1;
+  if (a.entry.kind === 'latent' && b.entry.kind === 'latent') return a.entry.index - b.entry.index;
+  const left = a.entry.kind === 'signal' ? a.entry.branches : null;
+  const right = b.entry.kind === 'signal' ? b.entry.branches : null;
+  if (left === null || right === null) return left === right ? 0 : left === null ? -1 : 1;
+  // Ordre lexicographique : [] < [0] < [0, 2] < [1].
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    if (left[i] !== right[i]) return left[i]! - right[i]!;
+  }
+  return left.length - right.length;
 }
 
 /**
@@ -1154,6 +1261,10 @@ function invalidEntryCauseReason(p: SimulatedPosition): string | null {
   const { branches } = cause as { branches?: unknown };
   if (branches !== null && !(Array.isArray(branches) && branches.every(isIndex))) {
     return 'has signal entry branches that are neither null nor a list of indices';
+  }
+  // Une liste canonique : c'est elle qui sert de clé au bilan par cause (`byEntryCause`).
+  if (branches !== null && branches.some((index, i) => i > 0 && index <= branches[i - 1]!)) {
+    return `has signal entry branches [${branches.join(', ')}] that are not strictly ascending`;
   }
   return null;
 }
