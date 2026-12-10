@@ -1,6 +1,7 @@
 import { describe, expect, it } from '@jest/globals';
 import type { IExchangePair } from '../exchange/exchange-config.interface.js';
 import { FOLLOW_MODES } from '../exchange/exchange-config.interface.js';
+import { MAX_RULE_GROUP_LABEL_LENGTH } from './strategy-engine.type.js';
 import {
   CATALOG_DEPENDENT_ISSUE_CODES,
   collectExecutableStrategyRulesIssues,
@@ -198,6 +199,96 @@ describe('collectRuleTreeIssues', () => {
           message: expect.any(String),
         },
       ]);
+    });
+
+    describe('the name of a group (since 0.53.0)', () => {
+      const close = (value: number) => ({
+        type: 'comparison',
+        operator: 'GT',
+        left: { type: 'price', field: 'close' },
+        right: { type: 'number', value },
+      });
+      const group = (label?: unknown) => ({
+        type: 'logical',
+        operator: 'AND',
+        conditions: [close(1)],
+        ...(label === undefined ? {} : { label }),
+      });
+
+      it('accepts a group without a name, and one with a name of 1 to 32 characters', () => {
+        expect(collectRuleTreeIssues(group(), 'entry')).toEqual([]);
+        expect(collectRuleTreeIssues(group('B'), 'entry')).toEqual([]);
+        expect(collectRuleTreeIssues(group('Breakout above the 20-day range'), 'entry')).toEqual(
+          [],
+        );
+        expect(
+          collectRuleTreeIssues(group('x'.repeat(MAX_RULE_GROUP_LABEL_LENGTH)), 'entry'),
+        ).toEqual([]);
+      });
+
+      it.each([
+        ['empty', ''],
+        ['blank', '   '],
+        ['untrimmed', ' Breakout'],
+        ['over 32 characters', 'x'.repeat(MAX_RULE_GROUP_LABEL_LENGTH + 1)],
+        ['on two lines', 'Break\nout'],
+        ['with a tab', 'Break\tout'],
+        ['not a text', 7],
+        ['null', null],
+      ])('refuses a name that is %s, on the group itself', (_case, label) => {
+        expect(collectRuleTreeIssues(group(label), 'entry')).toEqual([
+          {
+            path: 'entry',
+            code: 'INVALID_GROUP_LABEL',
+            message:
+              'The name of the group at entry must be a trimmed, non-empty text of at most 32 ' +
+              `characters on one line, got ${JSON.stringify(label)}.`,
+          },
+        ]);
+      });
+
+      it('checks the name of a nested group too', () => {
+        const tree = { type: 'logical', operator: 'OR', conditions: [group(''), close(2)] };
+        expect(collectRuleTreeIssues(tree, 'entry').map((i) => [i.path, i.code])).toEqual([
+          ['entry.conditions[0]', 'INVALID_GROUP_LABEL'],
+        ]);
+      });
+
+      it('refuses two conditions of one group with the same name, on the second one', () => {
+        const tree = {
+          type: 'logical',
+          operator: 'OR',
+          conditions: [group('Breakout'), group('Pullback'), group('Breakout')],
+        };
+        expect(collectRuleTreeIssues(tree, 'entry')).toEqual([
+          {
+            path: 'entry.conditions[2]',
+            code: 'DUPLICATE_GROUP_LABEL',
+            message:
+              'The group at entry.conditions[2] has the name "Breakout", already given to another ' +
+              'condition of entry: each name must tell one branch apart.',
+          },
+        ]);
+      });
+
+      it('allows the same name in two different groups, and names that differ only by case', () => {
+        // Deux groupes distincts ne se confondent pas à l'écran : seule une branche du OR de tête y
+        // est nommée, et deux de ses branches sont toujours sœurs. « breakout » se lit autrement.
+        const tree = {
+          type: 'logical',
+          operator: 'OR',
+          conditions: [
+            { type: 'logical', operator: 'AND', conditions: [group('Inner')], label: 'Breakout' },
+            { type: 'logical', operator: 'AND', conditions: [group('Inner')], label: 'breakout' },
+          ],
+        };
+        expect(collectRuleTreeIssues(tree, 'entry')).toEqual([]);
+      });
+
+      it('is not catalog-dependent: the app may block on it locally', () => {
+        expect(isCatalogDependentIssue({ code: 'INVALID_GROUP_LABEL' })).toBe(false);
+        expect(isCatalogDependentIssue({ code: 'DUPLICATE_GROUP_LABEL' })).toBe(false);
+      });
     });
 
     it('rejects an unknown comparison operator', () => {

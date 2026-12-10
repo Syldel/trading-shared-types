@@ -28,6 +28,7 @@ import {
   CROSS_DIRECTIONS,
   FUNCTION_KINDS,
   LOGICAL_OPERATORS,
+  MAX_RULE_GROUP_LABEL_LENGTH,
   PRICE_FIELDS,
   TRANSFORM_KINDS,
   TREND_DIRECTIONS,
@@ -68,6 +69,8 @@ export type StrategyStructureIssueCode =
   | 'UNKNOWN_NODE_TYPE'
   | 'UNKNOWN_LOGICAL_OPERATOR'
   | 'EMPTY_LOGICAL_CONDITIONS'
+  | 'INVALID_GROUP_LABEL'
+  | 'DUPLICATE_GROUP_LABEL'
   | 'UNKNOWN_COMPARISON_OPERATOR'
   | 'MISSING_OPERAND'
   | 'UNKNOWN_OPERAND_TYPE'
@@ -451,6 +454,58 @@ export function collectOperandStructureIssues(
 }
 
 /**
+ * Le nom d'un groupe (`LogicalGroup.label`, depuis 0.53.0) et ceux de ses enfants directs.
+ *
+ * Un nom absent est permis ; un nom présent est un texte nettoyé, non vide, sans caractère de
+ * contrôle, d'au plus `MAX_RULE_GROUP_LABEL_LENGTH` caractères — refusé et non tronqué. Deux
+ * enfants d'un même groupe ne portent pas le même nom : l'écran du rapport ferait d'eux une seule
+ * branche. L'anomalie se place sur le groupe fautif, pour que l'éditeur le désigne.
+ */
+function collectGroupLabelIssues(
+  group: Record<string, unknown>,
+  path: string,
+): StrategyValidationIssue[] {
+  const issues: StrategyValidationIssue[] = [];
+  const { label } = group;
+  if (
+    label !== undefined &&
+    (typeof label !== 'string' ||
+      label.length === 0 ||
+      label !== label.trim() ||
+      label.length > MAX_RULE_GROUP_LABEL_LENGTH ||
+      // eslint-disable-next-line no-control-regex
+      /[\u0000-\u001f\u007f]/.test(label))
+  ) {
+    issues.push({
+      path,
+      code: 'INVALID_GROUP_LABEL',
+      message:
+        `The name of the group at ${path} must be a trimmed, non-empty text of at most ` +
+        `${MAX_RULE_GROUP_LABEL_LENGTH} characters on one line, got ${JSON.stringify(label)}.`,
+    });
+  }
+
+  if (!Array.isArray(group.conditions)) return issues;
+  const seen = new Set<string>();
+  group.conditions.forEach((child, index) => {
+    const childLabel = asRecord(child)?.label;
+    if (typeof childLabel !== 'string') return;
+    if (seen.has(childLabel)) {
+      const childPath = `${path}.conditions[${index}]`;
+      issues.push({
+        path: childPath,
+        code: 'DUPLICATE_GROUP_LABEL',
+        message:
+          `The group at ${childPath} has the name ${JSON.stringify(childLabel)}, already given to ` +
+          `another condition of ${path}: each name must tell one branch apart.`,
+      });
+    }
+    seen.add(childLabel);
+  });
+  return issues;
+}
+
+/**
  * Parcourt récursivement un arbre de règles et collecte toutes les anomalies
  * de structure (type de nœud, opérateur, arité) et d'opérandes indicateur
  * qu'il contient.
@@ -482,6 +537,8 @@ export function collectRuleTreeIssues(
             `Allowed: ${LOGICAL_OPERATORS.join(', ')}.`,
         });
       }
+
+      issues.push(...collectGroupLabelIssues(current, path));
 
       if (!Array.isArray(current.conditions) || current.conditions.length === 0) {
         issues.push({

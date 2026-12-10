@@ -87,7 +87,27 @@ export interface LogicalGroup {
   type: 'logical';
   operator: LogicalOperator;
   conditions: RuleNode[];
+  /**
+   * Depuis 0.53.0, un nom facultatif (« Breakout ») : l'écran dit « Breakout » là où il disait
+   * « Branch 2 », pour une branche du `OR` de tête d'une règle d'entrée, la seule dont un trade
+   * retient la place (`BacktestEntryCause.branches`). C'est le `enter_tag` de Freqtrade, posé
+   * sur la règle plutôt qu'écrit par le code de la stratégie.
+   *
+   * **Il ne change rien à ce que la règle décide** : le moteur l'ignore, la trace et le rapport ne
+   * le portent pas — l'écran le relit dans la règle qu'il a envoyée. Absent plutôt que vide.
+   * `collectRuleTreeIssues` refuse un nom vide, non nettoyé, trop long (`MAX_RULE_GROUP_LABEL_LENGTH`)
+   * ou porté deux fois dans un même groupe : là où Freqtrade tronque en silence, un nom coupé ou
+   * en double ferait lire deux branches comme une seule.
+   */
+  label?: string;
 }
+
+/**
+ * Longueur maximale du nom d'un groupe (`LogicalGroup.label`), depuis 0.53.0. Mesurée sur l'écran
+ * qui le montre : la colonne d'un trade dans le rapport du mobile fait 115 px à 360 px de large,
+ * où 32 caractères tiennent en trois lignes.
+ */
+export const MAX_RULE_GROUP_LABEL_LENGTH = 32;
 
 /**
  * Règles d'un côté du marché. `entry` est obligatoire : une sortie ne peut

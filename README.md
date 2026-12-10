@@ -6,7 +6,7 @@ mobile app. Zero runtime dependencies, zero framework decorators — only `type`
 
 ## Contents
 
-- `strategy-engine.type.ts` — strategy rule AST (`RuleNode`, `Operand`, `IndicatorOperand`, `ComparisonCondition`, `TrendCondition`, `LogicalGroup`...)
+- `strategy-engine.type.ts` — strategy rule AST (`RuleNode`, `Operand`, `IndicatorOperand`, `ComparisonCondition`, `TrendCondition`, `LogicalGroup`...), and since 0.53.0 the optional name of a group (`LogicalGroup.label`, at most `MAX_RULE_GROUP_LABEL_LENGTH` characters), which `collectRuleTreeIssues` refuses when it is empty, untrimmed, too long or given twice in one group
 - `exchange-config.interface.ts` — exchange/pair/strategy config (`IExchange`, `IExchangeStrategy`, `LatentOrderStrategy`, `ProtectiveOrderStrategy`...)
 - `exchange-pairs.ts` — contract of the pairs stored one by one on the account by `nest-mongo-user` (`PairRecord`, `PairCreate`, `PairWrite`, `ExchangeSwitch`, the `409`/`400`/`404` bodies), the checks both the app and the account apply (`checkPairCreate`, `checkPairWrite`, `checkPairDocument`...), the library `PairProvenance` a pair keeps (since 0.43.0), and the two views of a stored pair: `botPairOf`, the `BotPair` the bot reads — `IExchangePair` plus the pair's `id` and `version` on the account since 0.49.0, which replaced `exchangePairOf`, without provenance — and `storablePairOf`, the `PairDocument` the app writes back
 - `exchange-meta.type.ts` — contract for `GET /exchanges/meta` (`ExchangesMetaResponse`, `IndicatorMetadata`, `StrategyMeta`...)
