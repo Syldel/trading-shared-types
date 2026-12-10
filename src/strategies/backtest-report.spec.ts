@@ -8,6 +8,8 @@ import {
 } from './backtest-report.js';
 import type {
   BacktestAnomaly,
+  BacktestEntryCause,
+  BacktestExitCause,
   BacktestExitLeg,
   BacktestFees,
   SimulatedPosition,
@@ -67,17 +69,28 @@ const exit = (side: PositionSide, hour: number, price: number): Event => ({
   price,
 });
 
-/** Une sortie entière ou partielle ; sur signal et en taker par défaut. */
+const SIGNAL_ENTRY: BacktestEntryCause = { kind: 'signal', branches: null };
+
+/**
+ * Une sortie entière ou partielle ; sur signal et en taker par défaut. Sa cause suit sa raison :
+ * la règle de sortie, décidée à la bougie même, pour un signal ; la première protection pour un stop
+ * ou un take-profit.
+ */
 function leg(
   hour: number,
   price: number,
   overrides: Partial<BacktestExitLeg> = {},
 ): BacktestExitLeg {
+  const reason = overrides.reason ?? 'signal';
   return {
     time: hour * H,
     price,
     fraction: 1,
-    reason: 'signal',
+    reason,
+    cause:
+      reason === 'signal'
+        ? { kind: 'exit-rule', decidedAt: hour * H }
+        : { kind: 'protection', index: 0 },
     role: 'taker',
     decidedByConvention: false,
     ...overrides,
@@ -92,11 +105,14 @@ function position(
   exits: BacktestExitLeg[] = [],
   overrides: Partial<SimulatedPosition> = {},
 ): SimulatedPosition {
+  const entryKind = overrides.entryKind ?? 'signal';
   return {
     side,
     entryTime: hour * H,
     entryPrice: price,
-    entryKind: 'signal',
+    entryKind,
+    // La cause suit le genre de l'entrée : un latent est le premier de sa liste.
+    entryCause: entryKind === 'latent' ? { kind: 'latent', index: 0 } : SIGNAL_ENTRY,
     entryRole: 'taker',
     size: 1,
     entryDecidedByConvention: false,
@@ -340,6 +356,7 @@ describe('buildBacktestReport — open positions and the curve', () => {
         entryTime: H,
         entryPrice: 100,
         entryKind: 'signal',
+        entryCause: SIGNAL_ENTRY,
         size: 1,
         exits: [],
         remaining: 1,
@@ -556,6 +573,123 @@ describe('buildBacktestReport — one position at a time, as the bot holds', () 
     expect(report.anomalies.map((a) => a.code)).toEqual(['OVERLAPPING_POSITION']);
     expect(report.carriedIn).toHaveLength(1);
     expect(report.short.trades).toBe(0);
+  });
+});
+
+/**
+ * Depuis 0.50.0, chaque position dit pourquoi elle est entrée et sortie. Le genre (`entryKind`,
+ * `reason`) décide des frais et des comptes ; la cause le précise. Deux champs qui disent la même
+ * chose peuvent diverger : le rapport refuse une position où ils ne concordent pas, plutôt que
+ * d'afficher un « stop-loss » expliqué par une règle de sortie.
+ */
+describe('buildBacktestReport — why a position entered and left', () => {
+  it('hands each trade and open position the causes the simulation gave', () => {
+    const latent: BacktestEntryCause = { kind: 'latent', index: 2 };
+    const ceased: BacktestExitCause = {
+      kind: 'entry-no-longer-true',
+      decidedAt: H,
+      ceased: ['rules.long.entry.conditions[1]'],
+    };
+    const report = buildReport({
+      positions: [
+        position('LONG', 1, 100, [leg(2, 110, { cause: ceased })]),
+        position('LONG', 3, 100, [], { entryKind: 'latent', entryCause: latent }),
+      ],
+      candles: candles(100, 110, 100, 100),
+      from: H,
+    });
+
+    expect(report.anomalies).toEqual([]);
+    expect(report.trades[0]?.entryCause).toEqual(SIGNAL_ENTRY);
+    expect(report.trades[0]?.exits[0]?.cause).toEqual(ceased);
+    expect(report.openPositions[0]?.entryCause).toEqual(latent);
+  });
+
+  it.each<[string, Partial<SimulatedPosition>, string]>([
+    ['no entry cause', { entryCause: undefined }, 'has no entry cause'],
+    [
+      'a cause of another kind than the entry',
+      { entryKind: 'latent', entryCause: SIGNAL_ENTRY },
+      'has an entry cause "signal" for an entry of kind "latent"',
+    ],
+    [
+      'branches that are not indices',
+      { entryCause: { ...SIGNAL_ENTRY, branches: [0.5] } },
+      'neither null nor a list of indices',
+    ],
+    [
+      'a latent cause without its place in the list',
+      { entryKind: 'latent', entryCause: { kind: 'latent', index: -1 } },
+      'whose index -1 is not one',
+    ],
+  ])('refuses a position with %s', (_label, overrides, message) => {
+    const report = buildReport({
+      positions: [position('LONG', 1, 100, [], overrides)],
+      candles: candles(100),
+      from: H,
+    });
+
+    expect(report.anomalies).toEqual([
+      expect.objectContaining({
+        code: 'INVALID_POSITION',
+        message: expect.stringContaining(message),
+      }),
+    ]);
+    expect(report.openPositions).toEqual([]);
+  });
+
+  it.each<[string, Partial<BacktestExitLeg>, string]>([
+    ['no cause', { cause: undefined }, 'exit #1 has no cause'],
+    [
+      'a stop-loss explained by a rule',
+      { reason: 'stop-loss', cause: { kind: 'exit-rule', decidedAt: 2 * H } },
+      'has a cause "exit-rule" for a "stop-loss" exit',
+    ],
+    [
+      'a signal explained by a protection',
+      { reason: 'signal', cause: { kind: 'protection', index: 0 } },
+      'has a cause "protection" for a "signal" exit',
+    ],
+    [
+      'an unknown cause',
+      { cause: { kind: 'liquidation' } as unknown as BacktestExitCause },
+      'has an unknown cause "liquidation"',
+    ],
+    [
+      'a reversal without the time of its decision',
+      { cause: { kind: 'reversal' } as unknown as BacktestExitCause },
+      'has a cause "reversal" whose decision time undefined is not a number',
+    ],
+    // `exitBehavior` retient une sortie décidée : la décision la précède, jamais ne la suit.
+    [
+      'a decision made after the exit itself',
+      { cause: { kind: 'exit-rule', decidedAt: 3 * H } },
+      'has a cause "exit-rule" decided at 10800000, after the exit itself',
+    ],
+    [
+      'an entry that ceased without the conditions that did',
+      {
+        cause: {
+          kind: 'entry-no-longer-true',
+          decidedAt: 2 * H,
+        } as unknown as BacktestExitCause,
+      },
+      'ceased conditions are not a list of paths',
+    ],
+  ])('refuses an exit with %s', (_label, overrides, message) => {
+    const report = buildReport({
+      positions: [position('LONG', 1, 100, [leg(2, 100, overrides)])],
+      candles: candles(100, 100),
+      from: H,
+    });
+
+    expect(report.anomalies).toEqual([
+      expect.objectContaining({
+        code: 'INVALID_POSITION',
+        message: expect.stringContaining(message),
+      }),
+    ]);
+    expect(report.trades).toEqual([]);
   });
 });
 

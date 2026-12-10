@@ -45,6 +45,56 @@ export const BACKTEST_EXIT_REASONS = ['signal', 'stop-loss', 'take-profit'] as c
 export type BacktestExitReason = (typeof BACKTEST_EXIT_REASONS)[number];
 
 /**
+ * **Pourquoi** une position a été ouverte, depuis 0.50.0 (étape 3a de l'historique des trades). Le
+ * genre de l'entrée reste dans `entryKind`, qui décide des frais et des comptes ; la cause le précise,
+ * et `buildBacktestReport` refuse une position où les deux ne concordent pas.
+ *
+ * - `signal` : la règle d'entrée de son côté, vraie à la bougie d'entrée, qui est celle de la décision :
+ *   ses branches vraies (`trueBranchesOf` : `null` quand la tête de la règle n'est pas un `OR`) ;
+ * - `latent` : l'ordre latent rempli, par sa place dans la liste latente de son côté — le n° 1
+ *   affiché est l'index 0, comme les journaux du bot. ⚠️ La condition qui l'avait fait poser n'est
+ *   pas tracée.
+ *
+ * **Le rapport ne porte pas la trace** (`RuleTrace`, l'arbre et ses valeurs) : elle pesait de 0,6 à
+ * 2,5 Kio par position, pour un écran qui n'en montre que la branche (mesuré le 2026-12-10, +45 % à
+ * +95 % sur 1 000 bougies). Un backtest se recalcule : la trace d'un trade se redemandera au bot
+ * (étape 3b).
+ */
+export type BacktestEntryCause =
+  | { kind: 'signal'; branches: number[] | null }
+  | { kind: 'latent'; index: number };
+
+export const BACKTEST_EXIT_CAUSES = [
+  'exit-rule',
+  'entry-no-longer-true',
+  'reversal',
+  'protection',
+] as const;
+export type BacktestExitCauseKind = (typeof BACKTEST_EXIT_CAUSES)[number];
+
+/**
+ * **Pourquoi** une sortie a eu lieu, depuis 0.50.0. `reason` en reste le genre (`signal`,
+ * `stop-loss`, `take-profit`), qui décide des frais et des comptes ; une sortie `signal` avait
+ * trois causes que rien ne distinguait.
+ *
+ * - `exit-rule` : la règle de sortie de son côté est devenue vraie ;
+ * - `entry-no-longer-true` : sans règle de sortie, la règle d'entrée a cessé d'être vraie. `ceased`
+ *   nomme les conditions vraies à la bougie d'avant qui ne le sont plus (`ceasedConditions`) ;
+ * - `reversal` : le côté opposé est entré. Si son côté demandait aussi la sortie, c'est cette demande
+ *   qui est rendue : la position serait sortie sans le retournement ;
+ * - `protection` : un stop-loss ou un take-profit, par sa place dans la liste `protective` de son côté.
+ *
+ * ⚠️ **Une sortie peut être décidée avant d'être faite** : `exitBehavior` (`EXIT_ON_PROFIT_ONLY`) retient
+ * une sortie à perte jusqu'à ce que le gain redevienne positif. `decidedAt` est l'ouverture de la
+ * bougie de la **décision** : quand elle précède `time`, c'est ce qui le dit. Jamais après.
+ */
+export type BacktestExitCause =
+  | { kind: 'exit-rule'; decidedAt: number }
+  | { kind: 'entry-no-longer-true'; decidedAt: number; ceased: string[] }
+  | { kind: 'reversal'; decidedAt: number }
+  | { kind: 'protection'; index: number };
+
+/**
  * Les frais **par côté**, par rôle, en fraction (0,00045 pour 0,045 %).
  *
  * **Requis, et non optionnels avec un défaut.** Un défaut serait un palier supposé, donc un coût
@@ -67,6 +117,8 @@ export interface BacktestExitLeg {
    */
   fraction: number;
   reason: BacktestExitReason;
+  /** Pourquoi : voir `BacktestExitCause`. Concorde avec `reason`. */
+  cause: BacktestExitCause;
   role: BacktestFillRole;
   /**
    * Tranchée par la **convention**, faute de connaître l'ordre des événements dans la bougie : un
@@ -87,6 +139,8 @@ export interface SimulatedPosition {
   entryTime: number;
   entryPrice: number;
   entryKind: BacktestEntryKind;
+  /** Pourquoi : voir `BacktestEntryCause`. Concorde avec `entryKind`. */
+  entryCause: BacktestEntryCause;
   entryRole: BacktestFillRole;
   /**
    * Part de l'allocation de la paire engagée, dans ]0, 1] : 1 pour une entrée sur signal (le bot
@@ -140,6 +194,7 @@ export interface BacktestTrade {
   entryTime: number;
   entryPrice: number;
   entryKind: BacktestEntryKind;
+  entryCause: BacktestEntryCause;
   entryRole: BacktestFillRole;
   /** Part de l'allocation engagée, dans ]0, 1]. */
   size: number;
@@ -169,6 +224,7 @@ export interface BacktestOpenPosition {
   entryTime: number;
   entryPrice: number;
   entryKind: BacktestEntryKind;
+  entryCause: BacktestEntryCause;
   size: number;
   /** Les sorties partielles déjà faites, un premier take-profit par exemple. */
   exits: BacktestExitLeg[];
@@ -691,6 +747,7 @@ export function buildBacktestReport({
       entryTime: p.entryTime,
       entryPrice: p.entryPrice,
       entryKind: p.entryKind,
+      entryCause: p.entryCause,
       entryRole: p.entryRole,
       size: p.size,
       exits: p.exits.map((leg) => ({ ...leg })),
@@ -712,6 +769,7 @@ export function buildBacktestReport({
         entryTime: p.entryTime,
         entryPrice: p.entryPrice,
         entryKind: p.entryKind,
+        entryCause: p.entryCause,
         size: p.size,
         exits: p.exits.map((leg) => ({ ...leg })),
         remaining: remainingFraction(p.exits),
@@ -1036,6 +1094,8 @@ function invalidPositionReason(p: SimulatedPosition): string | null {
   if (!isOneOf(BACKTEST_ENTRY_KINDS, p.entryKind)) {
     return `unknown entry kind "${String(p.entryKind)}"`;
   }
+  const entryCause = invalidEntryCauseReason(p);
+  if (entryCause) return entryCause;
   if (!isOneOf(BACKTEST_FILL_ROLES, p.entryRole)) {
     return `unknown entry role "${String(p.entryRole)}"`;
   }
@@ -1058,6 +1118,8 @@ function invalidPositionReason(p: SimulatedPosition): string | null {
     if (!isOneOf(BACKTEST_EXIT_REASONS, leg.reason)) {
       return `${at} has an unknown reason "${String(leg.reason)}"`;
     }
+    const cause = invalidExitCauseReason(leg);
+    if (cause) return `${at} ${cause}`;
     if (!isOneOf(BACKTEST_FILL_ROLES, leg.role)) {
       return `${at} has an unknown role "${String(leg.role)}"`;
     }
@@ -1070,6 +1132,66 @@ function invalidPositionReason(p: SimulatedPosition): string | null {
   const exited = sumFractions(p.exits);
   if (exited > 1 + WHOLE_TOLERANCE) return `its exits add up to ${exited} of the position`;
   return null;
+}
+
+/**
+ * La cause d'une entrée, relue comme non typée : un genre connu, qui concorde avec `entryKind`, et ce
+ * que ce genre exige.
+ */
+function invalidEntryCauseReason(p: SimulatedPosition): string | null {
+  const cause = p.entryCause as unknown;
+  if (!cause || typeof cause !== 'object') return 'has no entry cause';
+  const { kind } = cause as { kind?: unknown };
+  if (kind !== p.entryKind) {
+    return `has an entry cause "${String(kind)}" for an entry of kind "${String(p.entryKind)}"`;
+  }
+  if (kind === 'latent') {
+    const { index } = cause as { index?: unknown };
+    return isIndex(index)
+      ? null
+      : `has a latent entry cause whose index ${String(index)} is not one`;
+  }
+  const { branches } = cause as { branches?: unknown };
+  if (branches !== null && !(Array.isArray(branches) && branches.every(isIndex))) {
+    return 'has signal entry branches that are neither null nor a list of indices';
+  }
+  return null;
+}
+
+/** La cause d'une sortie, relue comme non typée : un genre connu, qui concorde avec `reason`. */
+function invalidExitCauseReason(leg: BacktestExitLeg): string | null {
+  const cause = leg.cause as unknown;
+  if (!cause || typeof cause !== 'object') return 'has no cause';
+  const { kind } = cause as { kind?: unknown };
+  if (!isOneOf(BACKTEST_EXIT_CAUSES, kind)) return `has an unknown cause "${String(kind)}"`;
+
+  const byProtection = leg.reason === 'stop-loss' || leg.reason === 'take-profit';
+  if ((kind === 'protection') !== byProtection) {
+    return `has a cause "${kind}" for a "${leg.reason}" exit`;
+  }
+  if (kind === 'protection') {
+    const { index } = cause as { index?: unknown };
+    return isIndex(index) ? null : `has a protection cause whose index ${String(index)} is not one`;
+  }
+  const { decidedAt, ceased } = cause as { decidedAt?: unknown; ceased?: unknown };
+  if (typeof decidedAt !== 'number' || !Number.isFinite(decidedAt)) {
+    return `has a cause "${kind}" whose decision time ${String(decidedAt)} is not a number`;
+  }
+  // Une décision peut précéder sa sortie (`exitBehavior`), jamais la suivre.
+  if (decidedAt > leg.time) {
+    return `has a cause "${kind}" decided at ${decidedAt}, after the exit itself`;
+  }
+  if (
+    kind === 'entry-no-longer-true' &&
+    !(Array.isArray(ceased) && ceased.every((path) => typeof path === 'string'))
+  ) {
+    return 'has an entry-no-longer-true cause whose ceased conditions are not a list of paths';
+  }
+  return null;
+}
+
+function isIndex(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
 function summarize(
