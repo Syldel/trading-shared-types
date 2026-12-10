@@ -20,9 +20,11 @@ import type { IExchangePair } from './exchange-config.interface.js';
  * (`strategy-library.ts`), sans file locale : une paire pilote de l'argent
  * réel, le compte fait autorité.
  *
- * **Ce que lit le bot ne change pas** : `/internal/users` et `/auth/me`
- * assemblent `tradingSettings.<exchange>.pairs` depuis la collection, dans la
- * forme `IExchangePair` d'avant, sans `id` ni `version` (`exchangePairOf`).
+ * **Ce que lit le bot** : `/internal/users` et `/auth/me` assemblent
+ * `tradingSettings.<exchange>.pairs` depuis la collection, dans la forme
+ * `IExchangePair`, plus l'`id` et la `version` de chaque paire depuis 0.49.0
+ * (`BotPair`, `botPairOf`) : le bot dira avec quelle version de quelle paire
+ * il a agi. Ces deux champs étaient retirés jusque-là.
  *
  * **Une paire dit d'où vient sa stratégie** (étape 5c2, 2026-12-01) : la
  * `provenance` nomme le document de la bibliothèque appliqué et sa version.
@@ -75,9 +77,42 @@ export interface PairProvenance {
 
 /**
  * Une paire telle que l'app l'écrit : `IExchangePair`, plus sa provenance. La provenance est au
- * compte et à l'app ; le bot lit `exchangePairOf`, qui ne la porte pas.
+ * compte et à l'app ; le bot lit `botPairOf`, qui ne la porte pas.
  */
 export type PairDocument = IExchangePair & { provenance?: PairProvenance };
+
+/**
+ * ============================================================================
+ * LA PAIRE TELLE QUE LE BOT LA LIT (depuis 0.49.0)
+ *
+ * `IExchangePair`, plus l'`id` et la `version` de la paire sur le compte —
+ * **ni** la provenance, **ni** les dates. Le chantier de l'historique des trades
+ * (`hyperliquid-mobile/docs/roadmap.md`, « l'historique et l'explication des
+ * trades du bot ») en a besoin : une décision du bot devra dire avec quelle
+ * version de quelle paire elle a été prise, et l'archive des versions de
+ * `nest-mongo-user` dira ce que cette version contenait.
+ *
+ * L'`id` et non le nom : une paire supprimée puis recréée sous le même nom
+ * n'est pas la même.
+ *
+ * ⚠️ Requis, et c'est voulu : une paire servie au bot sans eux ne viendrait que
+ * de l'ancien emplacement (`tradingSettings.<exchange>.pairs`), que
+ * `/internal/users` refuse désormais de servir plutôt que de l'assembler sans
+ * identité.
+ * ============================================================================
+ */
+export type BotPair = IExchangePair & {
+  /** `PairRecord.id` : `pr_` suivi de 24 chiffres hexadécimaux. */
+  id: string;
+  /** `PairRecord.version` : la version rangée sur le compte quand le bot a lu la liste. */
+  version: number;
+};
+
+/** Un exchange du compte, tel que le bot le lit : l'interrupteur, et ses paires. */
+export type BotExchange = {
+  enabled?: boolean;
+  pairs: BotPair[];
+};
 
 /**
  * Une paire telle que le compte la renvoie : le document, plus ce que le
@@ -278,6 +313,22 @@ const EXCHANGE_PAIR_FIELDS_COVER: ExchangePairFieldsCoverIExchangePair = true;
 void EXCHANGE_PAIR_FIELDS_COVER;
 
 /**
+ * Les champs que le bot lit d'une paire : ceux d'`IExchangePair`, et son
+ * identité sur le compte. `BotPairFieldsCoverBotPair` fait échouer la
+ * compilation si un champ ajouté à `BotPair` manquait ici.
+ */
+const BOT_PAIR_FIELD_LIST = [
+  ...EXCHANGE_PAIR_FIELD_LIST,
+  'id',
+  'version',
+] as const satisfies readonly (keyof BotPair)[];
+
+type BotPairFieldsCoverBotPair =
+  Exclude<keyof BotPair, (typeof BOT_PAIR_FIELD_LIST)[number]> extends never ? true : never;
+const BOT_PAIR_FIELDS_COVER: BotPairFieldsCoverBotPair = true;
+void BOT_PAIR_FIELDS_COVER;
+
+/**
  * Les champs qu'une paire range : ceux du bot, et la provenance.
  *
  * ⚠️ La liste doit couvrir `PairDocument` entier : un champ absent d'ici serait
@@ -475,18 +526,17 @@ export function checkExchangeSwitch(raw: unknown): PairIssue[] {
 }
 
 /**
- * Ce que le bot lit d'une paire : `IExchangePair`, rien d'autre — ni ce que le
- * compte seul écrit (`id`, `version`, dates), ni la provenance. Les champs sont
+ * Ce que le bot lit d'une paire rangée : `BotPair` — `IExchangePair`, son `id`
+ * et sa `version`, rien d'autre. Ni les dates, ni la provenance. Les champs sont
  * recopiés un à un depuis la liste du bot, et non retirés du reste : un champ
- * ajouté un jour à la paire (l'historique) n'arrive pas au bot sans qu'on le
- * décide.
+ * ajouté un jour à la paire n'arrive pas au bot sans qu'on le décide.
  *
- * Remplace `pairDocumentOf` avec `storablePairOf` depuis 0.43.0 : l'ancien nom
- * servait à la fois au bot et à l'app, et la provenance sépare ces deux usages.
- * Il a disparu plutôt que de changer de sens, pour que chaque appel choisisse.
+ * Remplace `exchangePairOf` depuis 0.49.0, qui retirait aussi l'`id` et la
+ * `version`. L'ancien nom a disparu plutôt que de changer de sens : chaque
+ * appel doit choisir ce qu'il sert.
  */
-export function exchangePairOf(pair: PairDocument): IExchangePair {
-  return pick(pair, EXCHANGE_PAIR_FIELD_LIST) as IExchangePair;
+export function botPairOf(record: PairRecord): BotPair {
+  return pick(record, BOT_PAIR_FIELD_LIST) as BotPair;
 }
 
 /**

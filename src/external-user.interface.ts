@@ -1,4 +1,5 @@
 import type { IExchange } from './exchange/exchange-config.interface';
+import type { BotExchange } from './exchange/exchange-pairs';
 
 /**
  * L'agent (API wallet Hyperliquid) qui signe les ordres de l'utilisateur, tel
@@ -21,18 +22,27 @@ export interface ExternalUserAgent {
   keyUpdatedAt: string;
 }
 
-export interface ExternalUser {
+/** Ce que `/internal/users` et `/auth/me` rendent tous deux d'un compte. */
+export interface AccountBase {
   _id: string;
   walletAddress: string;
   username: string;
   createdAt: string;
   updatedAt: string;
-  tradingSettings: Record<string, IExchange>;
   /**
    * Absent : aucune clé d'agent, ou une clé enregistrée avant que son
    * expiration soit demandée. Dans les deux cas le gateway refuse de signer.
    */
   agent?: ExternalUserAgent;
+}
+
+/**
+ * Le compte tel que `/internal/users` le rend au bot. Ses paires sont des
+ * `BotPair` depuis 0.49.0 : elles portent leur `id` et leur `version` sur le
+ * compte, et un compte encore à l'ancien emplacement n'est plus servi au bot.
+ */
+export interface ExternalUser extends AccountBase {
+  tradingSettings: Record<string, BotExchange>;
 }
 
 /**
@@ -62,7 +72,15 @@ export type AccountPermission = 'strategy:publish' | 'strategy:unpublish';
  * Le compte tel que `GET /auth/me` le rend à son propriétaire. `/internal/users`
  * (le bot) rend `ExternalUser`, sans droits : le bot n'en exerce aucun.
  */
-export interface AccountProfile extends ExternalUser {
+export interface AccountProfile extends AccountBase {
+  /**
+   * Les paires du compte, dans la forme d'avant l'étape 5a. Les paires de la
+   * collection y portent aussi leur `id` et leur `version` depuis 0.49.0, mais
+   * `/auth/me` sert encore celles d'un compte qui n'a pas été migré, qui n'en
+   * ont pas : le type ne promet donc que `IExchangePair`. L'app lit
+   * `GET /pairs` pour les paires elles-mêmes.
+   */
+  tradingSettings: Record<string, IExchange>;
   /**
    * Les droits que les rôles du compte lui donnent, calculés par le serveur.
    * `string[]` et non `AccountPermission[]` : un serveur plus récent peut

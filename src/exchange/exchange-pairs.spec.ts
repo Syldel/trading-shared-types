@@ -5,7 +5,7 @@ import {
   checkPairCreate,
   checkPairDocument,
   checkPairWrite,
-  exchangePairOf,
+  botPairOf,
   MAX_PAIR_DOCUMENT_CHARS,
   MAX_PAIR_NAME_LENGTH,
   PAIR_ID_PATTERN,
@@ -313,32 +313,53 @@ describe('checkExchangeSwitch', () => {
   });
 });
 
-describe('exchangePairOf', () => {
-  it('gives the bot the pair it has always read, without what the account alone writes', () => {
-    expect(exchangePairOf(RECORD)).toEqual(PAIR);
+describe('botPairOf', () => {
+  it('gives the bot the pair it has always read, with its id and version on the account', () => {
+    expect(botPairOf(RECORD)).toEqual({
+      ...PAIR,
+      id: 'pr_0123456789abcdef01234567',
+      version: 3,
+    });
+  });
+
+  // Une décision du bot devra dire avec quelle version de quelle paire elle a été prise : c'est
+  // ce qui la relie à l'archive des versions du compte (0.49.0).
+  it('keeps the id and the version, which tie a decision of the bot to what the pair held', () => {
+    const pair = botPairOf({ ...RECORD, version: 12 });
+    expect(pair.id).toBe(RECORD.id);
+    expect(pair.version).toBe(12);
   });
 
   it('keeps a disabled flag, and leaves an absent one absent', () => {
-    expect(exchangePairOf({ ...RECORD, enabled: false }).enabled).toBe(false);
+    expect(botPairOf({ ...RECORD, enabled: false }).enabled).toBe(false);
     const withoutFlag: PairRecord = { ...RECORD };
     delete withoutFlag.enabled;
-    expect('enabled' in exchangePairOf(withoutFlag)).toBe(false);
+    expect('enabled' in botPairOf(withoutFlag)).toBe(false);
   });
 
   // La provenance sert l'app à dire d'où vient la stratégie ; le bot exécute la copie, et ne doit
   // pas recevoir de quoi la confondre avec le document de la bibliothèque.
   it('never gives the bot the provenance, which belongs to the account and the app', () => {
-    expect('provenance' in exchangePairOf({ ...RECORD, provenance: PROVENANCE })).toBe(false);
+    expect('provenance' in botPairOf({ ...RECORD, provenance: PROVENANCE })).toBe(false);
+  });
+
+  it('gives the bot neither the dates nor the exchange, which it reads elsewhere', () => {
+    const pair = botPairOf(RECORD) as Record<string, unknown>;
+    expect(pair).not.toHaveProperty('createdAt');
+    expect(pair).not.toHaveProperty('storedAt');
+    expect(pair).not.toHaveProperty('exchange');
   });
 
   it('does not let a field added to the pair reach the bot unannounced', () => {
     const record = { ...RECORD, provenance: PROVENANCE, history: [] } as PairRecord;
-    expect(Object.keys(exchangePairOf(record))).toEqual([
+    expect(Object.keys(botPairOf(record))).toEqual([
       'name',
       'ratio',
       'enabled',
       'interval',
       'strategy',
+      'id',
+      'version',
     ]);
   });
 });
