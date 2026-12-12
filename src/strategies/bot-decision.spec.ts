@@ -67,6 +67,33 @@ describe('checkBotDecision', () => {
     );
   });
 
+  // 0.55.0 : l'ordre est parti, sa réponse s'est perdue. `orders` garde les tentatives déjà connues.
+  it('accepts an order whose result is unknown, with or without an attempt already read', () => {
+    const unknown = { filledBase: null, fullyFilled: null };
+    expect(checkBotDecision({ ...ENTRY, ...unknown, orders: [] })).toEqual([]);
+    expect(
+      checkBotDecision({
+        ...EXIT,
+        ...unknown,
+        orders: [{ oid: 101, tif: 'Alo', filledBase: '0.1' }],
+      }),
+    ).toEqual([]);
+  });
+
+  it.each([
+    ['fullyFilled', { filledBase: null }, 'filledBase'],
+    ['filledBase', { fullyFilled: null }, 'fullyFilled'],
+  ])('refuses a result unknown by half: %s is still given', (_given, patch, field) => {
+    expect(codesOf({ ...ENTRY, ...patch })).toEqual([[field, 'INVALID_FIELD']]);
+  });
+
+  it('refuses a result that is absent: unknown is said, never left out', () => {
+    expect(codesOf({ ...ENTRY, filledBase: undefined, fullyFilled: undefined })).toEqual([
+      ['filledBase', 'INVALID_FIELD'],
+      ['fullyFilled', 'INVALID_FIELD'],
+    ]);
+  });
+
   it('accepts the branches of a top OR, strictly increasing', () => {
     expect(checkBotDecision({ ...ENTRY, cause: { kind: 'signal', branches: [0, 2] } })).toEqual([]);
   });

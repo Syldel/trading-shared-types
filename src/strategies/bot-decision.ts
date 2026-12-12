@@ -21,6 +21,13 @@ import type { TradeExplanationExit } from './trade-explanation.js';
  * deux tentatives (ALO puis IOC) : il a jusqu'à deux `oid`. Un ordre refusé ou rempli en partie
  * s'enregistre aussi, avec ce qui a été rempli : c'est ce qui mesurera les entrées manquées.
  *
+ * **Un ordre au résultat inconnu s'enregistre aussi** (depuis 0.55.0) : le bot l'a envoyé et n'a pas eu de
+ * réponse claire. `filledBase` et `fullyFilled` valent alors `null`, ensemble, jamais `0` ni `false` — qui
+ * affirmeraient que rien n'a été rempli. Le premier trade réel en a été un, le 2026-12-12 : la machine du bot
+ * s'est mise en veille pendant que l'ordre attendait au carnet, il s'est exécuté, et sa raison n'était nulle part.
+ * L'étape 5 le rattachera à ses exécutions sans `oid` : même marché, même sens, après `sentAt`, et qu'aucune
+ * autre décision ne réclame. S'il reste un doute, elle le dira au lieu de choisir.
+ *
  * **Ce qui n'y est pas, par décision du 2026-12-11** : les ordres que le bot pose sans les exécuter —
  * protections et latents —, que l'étape 5 lira chez Hyperliquid (le type de l'ordre exécuté), et les
  * fermetures de secours du service de protection. Voir la roadmap, « 4b ».
@@ -88,11 +95,11 @@ interface BotDecisionBase {
   decisionCandleTime: number;
   /** L'instant où l'ordre est parti. */
   sentAt: number;
-  /** Les tentatives qui ont atteint l'exchange, dans l'ordre. Vide si aucune ne l'a atteint. */
+  /**
+   * Les tentatives dont l'exchange a rendu l'état, dans l'ordre. Vide si aucune ne l'a atteint — ou si la
+   * première est restée sans réponse : c'est `filledBase` qui distingue les deux.
+   */
   orders: BotDecisionOrder[];
-  /** Le total rempli, en base, décimal exact : `0` pour un ordre refusé. */
-  filledBase: string;
-  fullyFilled: boolean;
   /**
    * La version des types partagés du bot (`PACKAGE_VERSION`) : le moteur qui a lu la règle. Le bot n'a
    * pas de version propre à lui, et c'est par ce paquet que la forme d'une trace évolue.
@@ -100,19 +107,30 @@ interface BotDecisionBase {
   sharedTypesVersion: string;
 }
 
+/** Ce que l'ordre a rempli, lu chez l'exchange — ou **inconnu**, les deux champs à `null`. */
+export type BotDecisionResult =
+  | {
+      /** Le total rempli, en base, décimal exact : `0` pour un ordre refusé. */
+      filledBase: string;
+      fullyFilled: boolean;
+    }
+  | { filledBase: null; fullyFilled: null };
+
 /** Une entrée : `trace` est la règle d'entrée à la bougie de la décision, `null` pour du code. */
-export interface BotEntryDecision extends BotDecisionBase {
-  action: 'enter';
-  cause: BotEntryCause;
-  trace: RuleTrace | null;
-}
+export type BotEntryDecision = BotDecisionBase &
+  BotDecisionResult & {
+    action: 'enter';
+    cause: BotEntryCause;
+    trace: RuleTrace | null;
+  };
 
 /** Une sortie : `trace` suit la cause (`exit-rule` ↔ `exit-rule`…), `null` pour du code. */
-export interface BotExitDecision extends BotDecisionBase {
-  action: 'exit';
-  cause: BotExitCause;
-  trace: BotSignalExitTrace | null;
-}
+export type BotExitDecision = BotDecisionBase &
+  BotDecisionResult & {
+    action: 'exit';
+    cause: BotExitCause;
+    trace: BotSignalExitTrace | null;
+  };
 
 export type BotDecision = BotEntryDecision | BotExitDecision;
 
@@ -233,10 +251,16 @@ export function checkBotDecision(raw: unknown): BotDecisionIssue[] {
   if (raw.side !== 'LONG' && raw.side !== 'SHORT') invalid('side', 'LONG or SHORT');
   if (!isTime(raw.decisionCandleTime)) invalid('decisionCandleTime', 'a time in milliseconds');
   if (!isTime(raw.sentAt)) invalid('sentAt', 'a time in milliseconds');
-  if (typeof raw.filledBase !== 'string' || !DECIMAL_PATTERN.test(raw.filledBase)) {
-    invalid('filledBase', 'a decimal text');
+  // Un résultat inconnu l'est en entier : un seul `null` sur les deux serait une demi-réponse illisible.
+  const unknownResult = raw.filledBase === null && raw.fullyFilled === null;
+  if (!unknownResult) {
+    if (typeof raw.filledBase !== 'string' || !DECIMAL_PATTERN.test(raw.filledBase)) {
+      invalid('filledBase', 'a decimal text, or null together with fullyFilled');
+    }
+    if (typeof raw.fullyFilled !== 'boolean') {
+      invalid('fullyFilled', 'a boolean, or null together with filledBase');
+    }
   }
-  if (typeof raw.fullyFilled !== 'boolean') invalid('fullyFilled', 'a boolean');
   if (typeof raw.sharedTypesVersion !== 'string' || !VERSION_PATTERN.test(raw.sharedTypesVersion)) {
     invalid('sharedTypesVersion', 'a version such as 0.54.0');
   }
