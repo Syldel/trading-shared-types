@@ -32,5 +32,6 @@ export * from './strategies/strategy-validation.js';
 export * from './strategies/strategy.types.js';
 export * from './strategies/transform-registry.js';
 export * from './chart.type.js';
+export * from './charts/chart-layout.js';
 export * from './external-user.interface.js';
 export * from './package-version.js';

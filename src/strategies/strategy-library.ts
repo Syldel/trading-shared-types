@@ -1,5 +1,10 @@
 import type { IExchangeStrategy, StrategySideKey } from '../exchange/exchange-config.interface.js';
-import { isPlainObject, isTrimmedText } from './contract-checks.js';
+import {
+  isExpectedVersion,
+  isMillisecondsTime,
+  isPlainObject,
+  isTrimmedText,
+} from './contract-checks.js';
 
 /**
  * ============================================================================
@@ -394,7 +399,7 @@ export function checkStrategyLibraryDocument(raw: unknown): StrategyLibraryIssue
     ['createdAt', createdAt],
     ['updatedAt', updatedAt],
   ] as const) {
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    if (!isMillisecondsTime(value)) {
       issues.push({
         code: 'INVALID_TIMESTAMP',
         field,
@@ -483,7 +488,7 @@ export function checkStrategyLibraryExpectedVersion(
   raw: unknown,
   min: 0 | 1,
 ): StrategyLibraryIssue[] {
-  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= min) return [];
+  if (isExpectedVersion(raw, min)) return [];
   return [
     {
       code: 'INVALID_EXPECTED_VERSION',
