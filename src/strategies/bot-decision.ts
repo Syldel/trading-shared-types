@@ -1,5 +1,5 @@
 import type { BacktestExitCause } from './backtest-report.js';
-import { isPlainObject, isTrimmedText } from './contract-checks.js';
+import { ACCOUNT_ID_PATTERN, isPlainObject, isTrimmedText } from './contract-checks.js';
 import type { RuleTrace } from './rule-trace.js';
 import type { PositionSide } from './strategy-engine.type.js';
 import type { TradeExplanationExit } from './trade-explanation.js';
@@ -180,7 +180,6 @@ const DECISION_FIELDS: ReadonlySet<string> = new Set([
   'sharedTypesVersion',
 ]);
 
-const OWNER_ID_PATTERN = /^[0-9a-f]{24}$/;
 const PAIR_ID_PATTERN = /^pr_[0-9a-f]{24}$/;
 const DECIMAL_PATTERN = /^\d+(\.\d+)?$/;
 const VERSION_PATTERN = /^\d+\.\d+\.\d+$/;
@@ -232,7 +231,7 @@ export function checkBotDecision(raw: unknown): BotDecisionIssue[] {
   if (typeof raw.id !== 'string' || !BOT_DECISION_ID_PATTERN.test(raw.id)) {
     invalid('id', '"bd_" and 24 hexadecimal digits');
   }
-  if (typeof raw.ownerId !== 'string' || !OWNER_ID_PATTERN.test(raw.ownerId)) {
+  if (typeof raw.ownerId !== 'string' || !ACCOUNT_ID_PATTERN.test(raw.ownerId)) {
     invalid('ownerId', 'an account id of 24 hexadecimal digits');
   }
   if (typeof raw.pairId !== 'string' || !PAIR_ID_PATTERN.test(raw.pairId)) {

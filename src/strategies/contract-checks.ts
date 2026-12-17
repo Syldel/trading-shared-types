@@ -4,6 +4,9 @@
  * exporté par `index.ts`, et ne fait donc pas partie de l'API du paquet.
  */
 
+/** L'`_id` d'un compte (`nest-mongo-user`), en chaîne : 24 chiffres hexadécimaux. */
+export const ACCOUNT_ID_PATTERN = /^[0-9a-f]{24}$/;
+
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
