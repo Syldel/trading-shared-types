@@ -19,6 +19,7 @@ export * from './strategies/rule-trace.js';
 export * from './strategies/trade-explanation.js';
 export * from './strategies/bot-decision.js';
 export * from './strategies/pair-history.js';
+export * from './strategies/pair-review.js';
 export * from './strategies/backtestability.js';
 export * from './strategies/function-registry.js';
 export * from './strategies/operand-key.js';
