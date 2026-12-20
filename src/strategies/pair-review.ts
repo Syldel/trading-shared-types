@@ -5,6 +5,9 @@ import type {
   BacktestFillRole,
 } from './backtest-report.js';
 import type { BotEntryCause, BotExitCause } from './bot-decision.js';
+import { PAIR_ID_PATTERN } from '../exchange/exchange-pairs.js';
+import { isPlainObject } from './contract-checks.js';
+import { readTimeWindow, reportUnknownFields, type PairHistoryIssue } from './pair-history.js';
 import type { PositionSide } from './strategy-engine.type.js';
 
 /**
@@ -227,4 +230,104 @@ export interface PairReview {
   /** Par bougie, la sortie d'un retournement avant son entrée. */
   rows: PairReviewRow[];
   counts: Record<PairReviewVerdict, number>;
+}
+
+// --- La route --------------------------------------------------------------------------------------------
+
+/**
+ * La route du bot, depuis 0.59.0 : `GET /pairs/:pairId/review?from=…&to=…`, gardée par le jeton de
+ * l'utilisateur (`Authorization: Bearer`, celui que l'app tient déjà). Le compte vient **du jeton seul** :
+ * aucun paramètre ne le nomme, et une paire d'un autre compte se lit `PAIR_NOT_FOUND`.
+ */
+export const PAIR_REVIEW_ROUTE = '/pairs/:pairId/review';
+
+/**
+ * Un `_id` de compte de `nest-mongo-user` : le `sub` du jeton de l'utilisateur, que la garde de la route
+ * contrôle avant d'en faire le propriétaire de la revue. Exporté ici depuis 0.59.0, pour que le bot et
+ * `nest-mongo-user` reconnaissent un compte à la même forme.
+ */
+export { ACCOUNT_ID_PATTERN } from './contract-checks.js';
+
+/** Le chemin d'une revue, pour l'app. */
+export function pairReviewPath(pairId: string): string {
+  return `/pairs/${encodeURIComponent(pairId)}/review`;
+}
+
+/** La requête lue : la paire du chemin, et la fenêtre `[from, to)` des paramètres. */
+export interface PairReviewQuery {
+  pairId: string;
+  from: number;
+  to: number;
+}
+
+export type PairReviewQueryReading =
+  | { query: PairReviewQuery; issues: [] }
+  | { query: null; issues: PairHistoryIssue[] };
+
+const REVIEW_QUERY_FIELDS: readonly string[] = ['from', 'to'];
+
+/**
+ * Lit une requête de revue : `pairId` vient du chemin, `from` et `to` des paramètres, aux mêmes règles que
+ * l'historique (`readTimeWindow`, 31 jours au plus). Tout autre paramètre est refusé, `ownerId` compris :
+ * le compte ne se choisit pas, il se lit dans le jeton.
+ */
+export function readPairReviewQuery(pairId: unknown, raw: unknown): PairReviewQueryReading {
+  if (!isPlainObject(raw)) {
+    return {
+      query: null,
+      issues: [{ code: 'INVALID_FIELD', message: 'The query must be an object of parameters.' }],
+    };
+  }
+  const issues: PairHistoryIssue[] = [];
+  reportUnknownFields(raw, REVIEW_QUERY_FIELDS, issues);
+  if (typeof pairId !== 'string' || !PAIR_ID_PATTERN.test(pairId)) {
+    issues.push({
+      code: 'INVALID_FIELD',
+      field: 'pairId',
+      message: `pairId must be "pr_" and 24 hexadecimal digits, got ${JSON.stringify(pairId) ?? 'nothing'}.`,
+    });
+  }
+  const window = readTimeWindow(raw, issues);
+  if (issues.length > 0 || typeof pairId !== 'string' || window === null) {
+    return { query: null, issues };
+  }
+  return { query: { pairId, ...window }, issues: [] };
+}
+
+/**
+ * Les refus de la route. Le client lit `code`, jamais le texte ; un jeton absent ou invalide est un 401
+ * sans corps de ce type.
+ *
+ * - `INVALID_PAIR_REVIEW_QUERY` (400) : avec ses `issues` ;
+ * - `PAIR_NOT_FOUND` (404), `TOO_MANY_DECISIONS` (400) : relayés de l'historique (`nest-mongo-user`) ;
+ * - `PAIR_NOT_REVIEWABLE` (422) : la paire n'a aucune version dans la fenêtre, n'est pas sur Hyperliquid, a un
+ *   intervalle sans durée fixe, ou son interrupteur d'exchange ne se lit nulle part. Le texte dit lequel ;
+ * - `PAIR_MARKET_CHANGED` (422) : deux versions de la fenêtre n'ont pas le même marché ou le même
+ *   intervalle, et une revue ne compare qu'une série de bougies. `changedAt` dit où couper ;
+ * - `CANDLES_UNAVAILABLE` (422) : Hyperliquid ne garde que les 5 000 dernières bougies d'un intervalle, et
+ *   un backtest sur une série tronquée partirait à plat. `earliestFrom` dit le premier début possible,
+ *   quand il se calcule ;
+ * - `TOO_MANY_FILLS` (422) : Hyperliquid a pu tronquer les exécutions de la fenêtre ;
+ * - `REVIEW_IN_PROGRESS` (409) : une revue tourne déjà sur le bot, une seule à la fois ;
+ * - `UPSTREAM_UNAVAILABLE` (502) : `nest-mongo-user` ou le gateway n'a pas rendu de réponse exploitable.
+ */
+export type PairReviewErrorCode =
+  | 'INVALID_PAIR_REVIEW_QUERY'
+  | 'PAIR_NOT_FOUND'
+  | 'TOO_MANY_DECISIONS'
+  | 'PAIR_NOT_REVIEWABLE'
+  | 'PAIR_MARKET_CHANGED'
+  | 'CANDLES_UNAVAILABLE'
+  | 'TOO_MANY_FILLS'
+  | 'REVIEW_IN_PROGRESS'
+  | 'UPSTREAM_UNAVAILABLE';
+
+export interface PairReviewRejection {
+  code: PairReviewErrorCode;
+  message: string;
+  issues?: PairHistoryIssue[];
+  /** `PAIR_MARKET_CHANGED` : la `validFrom` de la première version d'un autre marché. */
+  changedAt?: number;
+  /** `CANDLES_UNAVAILABLE` : le premier `from` que les bougies disponibles permettent. */
+  earliestFrom?: number;
 }

@@ -146,6 +146,65 @@ function readTime(value: unknown): number | null {
   return isMillisecondsTime(time) ? time : null;
 }
 
+/** Signale chaque paramètre hors de `fields` : refusé plutôt qu'ignoré. */
+export function reportUnknownFields(
+  raw: Record<string, unknown>,
+  fields: readonly string[],
+  issues: PairHistoryIssue[],
+): void {
+  for (const field of Object.keys(raw)) {
+    if (!fields.includes(field)) {
+      issues.push({
+        code: 'UNKNOWN_FIELD',
+        field,
+        message: `Unknown parameter "${field}": the query holds only ${fields.join(', ')}.`,
+      });
+    }
+  }
+}
+
+/**
+ * Lit `from` et `to` : en nombres, ou en texte de chiffres tel qu'une URL les porte, `to` après `from`, et
+ * au plus `MAX_PAIR_HISTORY_WINDOW_MS` entre les deux. Partagée par l'historique et la revue d'une paire,
+ * pour que les deux routes refusent les mêmes fenêtres avec les mêmes anomalies.
+ */
+export function readTimeWindow(
+  raw: Record<string, unknown>,
+  issues: PairHistoryIssue[],
+): { from: number; to: number } | null {
+  const invalid = (field: string) =>
+    issues.push({
+      code: 'INVALID_FIELD',
+      field,
+      message: `${field} must be a time in milliseconds, got ${JSON.stringify(raw[field]) ?? 'nothing'}.`,
+    });
+  const from = readTime(raw.from);
+  const to = readTime(raw.to);
+  if (from === null) invalid('from');
+  if (to === null) invalid('to');
+  if (from === null || to === null) return null;
+
+  if (from >= to) {
+    issues.push({
+      code: 'INVALID_FIELD',
+      field: 'to',
+      message: `to must come after from, got from ${from} and to ${to}.`,
+    });
+    return null;
+  }
+  if (to - from > MAX_PAIR_HISTORY_WINDOW_MS) {
+    issues.push({
+      code: 'WINDOW_TOO_LONG',
+      field: 'to',
+      message:
+        `The window lasts ${to - from} ms, above the limit of ${MAX_PAIR_HISTORY_WINDOW_MS} ms ` +
+        '(31 days): read a shorter one.',
+    });
+    return null;
+  }
+  return { from, to };
+}
+
 /**
  * Lit et contrôle une requête d'historique. `from` et `to` s'acceptent en nombres, ou en texte de chiffres
  * tel qu'une URL les porte ; tout autre champ est refusé plutôt qu'ignoré. Rend la requête lue, ou la
@@ -167,15 +226,7 @@ export function readPairHistoryQuery(raw: unknown): PairHistoryQueryReading {
       message: `${field} must be ${expected}, got ${JSON.stringify(raw[field]) ?? 'nothing'}.`,
     });
 
-  for (const field of Object.keys(raw)) {
-    if (!QUERY_FIELDS.includes(field)) {
-      issues.push({
-        code: 'UNKNOWN_FIELD',
-        field,
-        message: `Unknown parameter "${field}": the query holds only ${QUERY_FIELDS.join(', ')}.`,
-      });
-    }
-  }
+  reportUnknownFields(raw, QUERY_FIELDS, issues);
 
   const { ownerId, pairId } = raw;
   if (typeof ownerId !== 'string' || !ACCOUNT_ID_PATTERN.test(ownerId)) {
@@ -184,37 +235,15 @@ export function readPairHistoryQuery(raw: unknown): PairHistoryQueryReading {
   if (typeof pairId !== 'string' || !PAIR_ID_PATTERN.test(pairId)) {
     invalid('pairId', '"pr_" and 24 hexadecimal digits');
   }
-  const from = readTime(raw.from);
-  const to = readTime(raw.to);
-  if (from === null) invalid('from', 'a time in milliseconds');
-  if (to === null) invalid('to', 'a time in milliseconds');
-
-  if (from !== null && to !== null) {
-    if (from >= to) {
-      issues.push({
-        code: 'INVALID_FIELD',
-        field: 'to',
-        message: `to must come after from, got from ${from} and to ${to}.`,
-      });
-    } else if (to - from > MAX_PAIR_HISTORY_WINDOW_MS) {
-      issues.push({
-        code: 'WINDOW_TOO_LONG',
-        field: 'to',
-        message:
-          `The window lasts ${to - from} ms, above the limit of ${MAX_PAIR_HISTORY_WINDOW_MS} ms ` +
-          '(31 days): read a shorter one.',
-      });
-    }
-  }
+  const window = readTimeWindow(raw, issues);
 
   if (
     issues.length > 0 ||
     typeof ownerId !== 'string' ||
     typeof pairId !== 'string' ||
-    from === null ||
-    to === null
+    window === null
   ) {
     return { query: null, issues };
   }
-  return { query: { ownerId, pairId, from, to }, issues: [] };
+  return { query: { ownerId, pairId, ...window }, issues: [] };
 }
