@@ -33,6 +33,21 @@ function numberParam(name: string, label: string, defaultValue: number): Indicat
   return { type: 'number', name, label, defaultValue };
 }
 
+/**
+ * Un nombre de bougies : entier, et au moins `min`.
+ *
+ * `min` vaut 1, sauf pour les indicateurs qui ne rendent aucun nombre sur une seule bougie : `hma`
+ * (moyenne sur une demi-période), `chop` (division par log(1)) et `bbp` (bandes de largeur nulle).
+ */
+function periodParam(
+  name: string,
+  label: string,
+  defaultValue: number,
+  min = 1,
+): IndicatorParameter {
+  return { type: 'number', name, label, defaultValue, min, integer: true };
+}
+
 export const INDICATOR_REGISTRY: { [N in IndicatorName]: IndicatorMetadata } = {
   // =========================================================
   // INDICATEURS STANDARDS (Mono-Sortie / Période Unique)
@@ -41,43 +56,43 @@ export const INDICATOR_REGISTRY: { [N in IndicatorName]: IndicatorMetadata } = {
     name: 'ema',
     label: 'Exponential Moving Average',
     overlay: true,
-    parameters: [numberParam('period', 'Period', 9)],
+    parameters: [periodParam('period', 'Period', 9)],
   },
   sma: {
     name: 'sma',
     label: 'Simple Moving Average',
     overlay: true,
-    parameters: [numberParam('period', 'Period', 20)],
+    parameters: [periodParam('period', 'Period', 20)],
   },
   hma: {
     name: 'hma',
     label: 'Hull Moving Average',
     overlay: true,
-    parameters: [numberParam('period', 'Period', 9)],
+    parameters: [periodParam('period', 'Period', 9, 2)],
   },
   rsi: {
     name: 'rsi',
     label: 'Relative Strength Index',
     overlay: false,
-    parameters: [numberParam('period', 'Period', 14)],
+    parameters: [periodParam('period', 'Period', 14)],
   },
   atr: {
     name: 'atr',
     label: 'Average True Range',
     overlay: false,
-    parameters: [numberParam('period', 'Period', 14)],
+    parameters: [periodParam('period', 'Period', 14)],
   },
   sd: {
     name: 'sd',
     label: 'Standard Deviation',
     overlay: false,
-    parameters: [numberParam('period', 'Period', 14)],
+    parameters: [periodParam('period', 'Period', 14)],
   },
   chop: {
     name: 'chop',
     label: 'Choppiness Index',
     overlay: false,
-    parameters: [numberParam('period', 'Period', 14)],
+    parameters: [periodParam('period', 'Period', 14, 2)],
   },
   obv: {
     name: 'obv',
@@ -94,9 +109,9 @@ export const INDICATOR_REGISTRY: { [N in IndicatorName]: IndicatorMetadata } = {
     label: 'MACD (Moving Average Convergence Divergence)',
     overlay: false,
     parameters: [
-      numberParam('fastPeriod', 'Fast Period', 12),
-      numberParam('slowPeriod', 'Slow Period', 26),
-      numberParam('signalPeriod', 'Signal Period', 9),
+      periodParam('fastPeriod', 'Fast Period', 12),
+      periodParam('slowPeriod', 'Slow Period', 26),
+      periodParam('signalPeriod', 'Signal Period', 9),
     ],
     ...withSubFields('macd'),
   },
@@ -104,7 +119,7 @@ export const INDICATOR_REGISTRY: { [N in IndicatorName]: IndicatorMetadata } = {
     name: 'adx',
     label: 'ADX / DMI (Average Directional Index)',
     overlay: false,
-    parameters: [numberParam('period', 'Period', 14)],
+    parameters: [periodParam('period', 'Period', 14)],
     ...withSubFields('adx'),
   },
   ichimoku: {
@@ -112,10 +127,10 @@ export const INDICATOR_REGISTRY: { [N in IndicatorName]: IndicatorMetadata } = {
     label: 'Ichimoku Cloud',
     overlay: true,
     parameters: [
-      numberParam('conversionPeriod', 'Tenkan (Conversion)', 9),
-      numberParam('basePeriod', 'Kijun (Base)', 26),
-      numberParam('spanPeriod', 'Senkou Span B', 52),
-      numberParam('displacement', 'Displacement (Chikou/Cloud)', 26),
+      periodParam('conversionPeriod', 'Tenkan (Conversion)', 9),
+      periodParam('basePeriod', 'Kijun (Base)', 26),
+      periodParam('spanPeriod', 'Senkou Span B', 52),
+      periodParam('displacement', 'Displacement (Chikou/Cloud)', 26),
     ],
     ...withSubFields('ichimoku'),
   },
@@ -124,7 +139,7 @@ export const INDICATOR_REGISTRY: { [N in IndicatorName]: IndicatorMetadata } = {
     label: 'Bollinger Bands',
     overlay: true,
     parameters: [
-      numberParam('period', 'Period', 20),
+      periodParam('period', 'Period', 20),
       numberParam('stdDev', 'Standard Deviation', 2),
     ],
     ...withSubFields('bb'),
@@ -134,7 +149,7 @@ export const INDICATOR_REGISTRY: { [N in IndicatorName]: IndicatorMetadata } = {
     label: 'Bollinger Band Width',
     overlay: false,
     parameters: [
-      numberParam('period', 'Period', 20),
+      periodParam('period', 'Period', 20),
       numberParam('stdDev', 'Standard Deviation', 2),
     ],
   },
@@ -143,7 +158,7 @@ export const INDICATOR_REGISTRY: { [N in IndicatorName]: IndicatorMetadata } = {
     label: 'Bollinger %B',
     overlay: false,
     parameters: [
-      numberParam('period', 'Period', 20),
+      periodParam('period', 'Period', 20, 2),
       numberParam('stdDev', 'Standard Deviation', 2),
     ],
   },
@@ -152,10 +167,10 @@ export const INDICATOR_REGISTRY: { [N in IndicatorName]: IndicatorMetadata } = {
     label: 'Stochastic RSI',
     overlay: false,
     parameters: [
-      numberParam('rsiPeriod', 'RSI Period', 14),
-      numberParam('stochasticPeriod', 'Stochastic Period', 14),
-      numberParam('kPeriod', 'K Period', 3),
-      numberParam('dPeriod', 'D Period', 3),
+      periodParam('rsiPeriod', 'RSI Period', 14),
+      periodParam('stochasticPeriod', 'Stochastic Period', 14),
+      periodParam('kPeriod', 'K Period', 3),
+      periodParam('dPeriod', 'D Period', 3),
     ],
     ...withSubFields('stochrsi'),
   },
@@ -163,21 +178,21 @@ export const INDICATOR_REGISTRY: { [N in IndicatorName]: IndicatorMetadata } = {
     name: 'supertrend',
     label: 'Supertrend',
     overlay: true,
-    parameters: [numberParam('period', 'Period', 10), numberParam('multiplier', 'Multiplier', 3)],
+    parameters: [periodParam('period', 'Period', 10), numberParam('multiplier', 'Multiplier', 3)],
     ...withSubFields('supertrend'),
   },
   keltner: {
     name: 'keltner',
     label: 'Keltner Channels',
     overlay: true,
-    parameters: [numberParam('period', 'Period', 20), numberParam('multiplier', 'Multiplier', 2)],
+    parameters: [periodParam('period', 'Period', 20), numberParam('multiplier', 'Multiplier', 2)],
     ...withSubFields('keltner'),
   },
   donchian: {
     name: 'donchian',
     label: 'Donchian Channels',
     overlay: true,
-    parameters: [numberParam('period', 'Period', 20)],
+    parameters: [periodParam('period', 'Period', 20)],
     ...withSubFields('donchian'),
   },
   pivotpoints: {

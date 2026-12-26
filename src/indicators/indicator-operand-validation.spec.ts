@@ -1,6 +1,13 @@
 import { describe, expect, it } from '@jest/globals';
-import { getIndicatorSubFieldNames, INDICATOR_SUBFIELDS } from './indicator-subfields.js';
+import {
+  getIndicatorSubFieldNames,
+  INDICATOR_SUBFIELDS,
+  isMultiLineIndicator,
+} from './indicator-subfields.js';
 import { validateIndicatorOperand } from './indicator-operand-validation.js';
+import { INDICATOR_REGISTRY } from './indicator-registry.js';
+import { INDICATOR_NAMES } from './indicator-request.types.js';
+import type { IndicatorName } from './indicator-request.types.js';
 
 describe('validateIndicatorOperand', () => {
   it('accepts a multi-output indicator with an explicit valid line', () => {
@@ -120,8 +127,8 @@ describe('validateIndicatorOperand — parameter types', () => {
 
   /**
    * L'itération porte sur les paramètres *déclarés*, jamais sur les clés
-   * reçues : une clé inconnue vient probablement d'un bot plus récent, et la
-   * refuser ferait échouer un client en retard sur son propre serveur.
+   * reçues. Une clé inconnue est refusée un étage plus haut, par
+   * `collectOperandStructureIssues` (`UNKNOWN_FIELD`), avec le verdict au serveur.
    */
   it('ignores a key the registry does not declare as a parameter', () => {
     expect(validateIndicatorOperand({ name: 'ema', period: 9, smoothing: 'wilder' })).toBeNull();
@@ -129,6 +136,81 @@ describe('validateIndicatorOperand — parameter types', () => {
     expect(
       validateIndicatorOperand({ name: 'ema', type: 'indicator', offset: 2, period: 9 }),
     ).toBeNull();
+  });
+
+  /**
+   * Une période est un nombre entier de bougies. Le calcul ne refuse pas les autres : mesuré avec le
+   * moteur du bot, `close > sma(2.5)` et `close > donchian(0).upper` sont vrais à toutes les bougies.
+   */
+  describe('a period', () => {
+    const operandOf = (name: IndicatorName, values: Record<string, unknown>) => ({
+      name,
+      ...(isMultiLineIndicator(name) ? { subField: getIndicatorSubFieldNames(name)[0] } : {}),
+      ...values,
+    });
+    const isMultiplier = (parameter: string) => ['stdDev', 'multiplier'].includes(parameter);
+    const numbers = INDICATOR_NAMES.flatMap((name) =>
+      INDICATOR_REGISTRY[name].parameters.flatMap((parameter) =>
+        parameter.type === 'number' ? [{ name, parameter }] : [],
+      ),
+    );
+    const periods = numbers.filter(({ parameter }) => !isMultiplier(parameter.name));
+
+    // Tout paramètre numérique est une période, sauf les deux multiplicateurs : un paramètre ajouté
+    // au registre sans ses bornes fait tomber ce test.
+    it('is refused at zero, below, or between two whole numbers, for every indicator', () => {
+      expect(periods).toHaveLength(25);
+      for (const { name, parameter } of periods) {
+        for (const value of [0, -1, 2.5]) {
+          const issue = validateIndicatorOperand(operandOf(name, { [parameter.name]: value }));
+          expect([name, value, issue?.code, issue?.parameter]).toEqual([
+            name,
+            value,
+            'INVALID_INDICATOR_PARAM',
+            parameter.name,
+          ]);
+        }
+      }
+    });
+
+    it('is accepted from the smallest one that gives a number', () => {
+      const above1: Record<string, number> = {};
+      for (const { name, parameter } of periods) {
+        const min = parameter.min!;
+        if (min > 1) above1[`${name}.${parameter.name}`] = min;
+
+        const at = (value: number) =>
+          validateIndicatorOperand(operandOf(name, { [parameter.name]: value }))?.code ?? null;
+        expect([name, at(min - 1), at(min), at(500)]).toEqual([
+          name,
+          'INVALID_INDICATOR_PARAM',
+          null,
+          null,
+        ]);
+      }
+
+      // Sur une seule bougie, ces trois-là ne rendent aucun nombre.
+      expect(above1).toEqual({ 'hma.period': 2, 'chop.period': 2, 'bbp.period': 2 });
+    });
+
+    it('says what a period must be, and what it received', () => {
+      expect(validateIndicatorOperand({ name: 'sma', period: 2.5 })?.message).toBe(
+        'Parameter "period" of indicator "sma" must be a whole number, at least 1 (received: 2.5). ' +
+          'Such a value is computed as-is, not corrected.',
+      );
+    });
+
+    it('leaves a multiplier free to carry decimals', () => {
+      const multipliers = numbers.filter(({ parameter }) => isMultiplier(parameter.name));
+
+      expect(multipliers).toHaveLength(5);
+      for (const { name, parameter } of multipliers) {
+        expect([
+          name,
+          validateIndicatorOperand(operandOf(name, { [parameter.name]: 2.5 })),
+        ]).toEqual([name, null]);
+      }
+    });
   });
 
   describe('a parameter declared as a select', () => {

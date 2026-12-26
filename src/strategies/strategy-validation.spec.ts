@@ -1333,14 +1333,17 @@ describe('collectPairIssues', () => {
       expect(issues.map((i) => i.code)).toEqual(['RETIRED_TRAILING_MODE']);
     });
 
-    it('leaves latent entries alone', () => {
+    it('has no meaning on a latent entry, where it is refused as any unknown field', () => {
       // `followMode` n'appartient qu'aux protections : un ordre latent n'est pas
-      // encore une position, il n'a rien a resserrer.
+      // encore une position, il n'a rien a resserrer. Accepté jusqu'à 0.59.0,
+      // sans que rien ne dise que le champ n'avait aucun effet.
       const issues = collectPairIssues(
         pairWith(rulesStrategy({ long: { latent: [{ ...SOUND_LATENT, trailingMode: true }] } })),
       );
 
-      expect(issues).toEqual([]);
+      expect(issues.map(({ code, path }) => [code, path])).toEqual([
+        ['UNKNOWN_FIELD', 'BTC.strategy.long.latent[0].trailingMode'],
+      ]);
     });
   });
 
@@ -1845,7 +1848,7 @@ describe('CATALOG_DEPENDENT_ISSUE_CODES / isCatalogDependentIssue', () => {
   // ce test doit faire échouer la CI, pas passer inaperçu — c'est le seul
   // rempart contre un client qui bloquerait à tort sur un catalogue plus
   // récent côté serveur (voir l'en-tête de CATALOG_DEPENDENT_ISSUE_CODES).
-  it('contains exactly the catalog-backed codes (indicator names/subFields, transform/fn kinds, fn arity)', () => {
+  it('contains exactly the catalog-backed codes (indicator names/subFields, transform/fn kinds, fn arity, unknown fields)', () => {
     expect([...CATALOG_DEPENDENT_ISSUE_CODES].sort()).toEqual(
       [
         'UNKNOWN_INDICATOR',
@@ -1855,6 +1858,7 @@ describe('CATALOG_DEPENDENT_ISSUE_CODES / isCatalogDependentIssue', () => {
         'INVALID_TRANSFORM_KIND',
         'INVALID_FN_KIND',
         'INVALID_FN_ARITY',
+        'UNKNOWN_FIELD',
       ].sort(),
     );
   });
@@ -1867,6 +1871,7 @@ describe('CATALOG_DEPENDENT_ISSUE_CODES / isCatalogDependentIssue', () => {
     'INVALID_TRANSFORM_KIND',
     'INVALID_FN_KIND',
     'INVALID_FN_ARITY',
+    'UNKNOWN_FIELD',
   ] as const)('flags "%s" as catalog-dependent', (code) => {
     expect(isCatalogDependentIssue({ code })).toBe(true);
   });
@@ -1882,6 +1887,7 @@ describe('CATALOG_DEPENDENT_ISSUE_CODES / isCatalogDependentIssue', () => {
     'ARITH_TOO_DEEP',
     'EMPTY_STRATEGY_RULES',
     'DUPLICATE_EXPRESSION_KEY',
+    'INVALID_FIELD_VALUE',
   ] as const)('does not flag "%s" — a compile-time AST code, safe to block on locally', (code) => {
     expect(isCatalogDependentIssue({ code })).toBe(false);
   });

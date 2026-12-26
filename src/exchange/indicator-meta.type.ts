@@ -13,9 +13,12 @@ interface IndicatorParameterBase {
 export interface NumberIndicatorParameter extends IndicatorParameterBase {
   type: 'number';
   defaultValue: number;
+  /** La validation refuse une valeur plus petite (`INVALID_INDICATOR_PARAM`). */
   min?: number;
   max?: number;
   step?: number;
+  /** Un nombre entier, comme toute période : la validation refuse une valeur à virgule. */
+  integer?: boolean;
 }
 
 export interface StringIndicatorParameter extends IndicatorParameterBase {

@@ -1,12 +1,13 @@
 import type {
   ExitBehavior,
   ExpressionAnchor,
+  FollowMode,
   IExchangePair,
   IExchangeStrategy,
   PriceAnchor,
   PriceDistance,
-  ProtectiveOrderEntry,
   StrategySideKey,
+  TpslType,
 } from '../exchange/exchange-config.interface.js';
 import {
   ANCHOR_SOURCES,
@@ -22,6 +23,18 @@ import {
 } from '../indicators/indicator-operand-validation.js';
 import { FUNCTION_REGISTRY } from './function-registry.js';
 import { buildOperandKey } from './operand-key.js';
+import {
+  LATENT_ENTRY_FIELDS,
+  PRICE_DISTANCE_FIELDS,
+  PROTECTIVE_ENTRY_FIELDS,
+  SIDE_SIGNALS_FIELDS,
+  STRATEGY_FIELDS,
+  STRATEGY_SIDE_FIELDS,
+  anchorFieldsOf,
+  collectUnknownFieldIssues,
+  operandFieldsOf,
+  ruleNodeFieldsOf,
+} from './strategy-fields.js';
 import {
   ARITH_OPERATORS,
   COMPARISON_OPERATORS,
@@ -111,7 +124,9 @@ export type StrategyStructureIssueCode =
   | 'UNKNOWN_EXIT_BEHAVIOR'
   | 'INVALID_SIDE_SIGNALS'
   | 'SIGNALS_ON_CODED_STRATEGY'
-  | 'NOTHING_CAN_ACT';
+  | 'NOTHING_CAN_ACT'
+  | 'UNKNOWN_FIELD'
+  | 'INVALID_FIELD_VALUE';
 
 /** Anomalie de nœud ou d'opérande, située dans la structure de la stratégie. */
 export interface StrategyValidationIssue {
@@ -149,6 +164,10 @@ export interface StrategyValidationIssue {
  * autorité pour eux — le client les ignore localement et attend le verdict
  * serveur au moment de la sauvegarde.
  *
+ * `UNKNOWN_FIELD` en fait partie : les paramètres d'un indicateur viennent du
+ * registre, et un champ que ce build ne connaît pas peut avoir été ajouté
+ * depuis (`LogicalGroup.label` l'a été en 0.53.0).
+ *
  * Tous les autres codes portent sur la **grammaire** de l'AST (type de
  * nœud, opérateur, arité, profondeur...) : ils dépendent d'unions
  * TypeScript figées à la compilation, dont la liste ne peut de toute façon
@@ -165,6 +184,7 @@ export const CATALOG_DEPENDENT_ISSUE_CODES: ReadonlySet<StrategyValidationIssue[
   'INVALID_TRANSFORM_KIND',
   'INVALID_FN_KIND',
   'INVALID_FN_ARITY',
+  'UNKNOWN_FIELD',
 ]);
 
 /**
@@ -182,6 +202,49 @@ type RawNode = Record<string, unknown> | null | undefined;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : null;
+}
+
+/** Absent, ou écrit `null` : les deux disent « rien ici » là où un champ est facultatif. */
+function isAbsent(value: unknown): value is undefined | null {
+  return value === undefined || value === null;
+}
+
+/**
+ * Une valeur que son champ n'admet pas.
+ *
+ * Le pendant d'`UNKNOWN_FIELD` : le champ est le bon, mais ce qu'il porte serait lu de travers, et
+ * sans un mot. `tpsl: "SL"` n'est ni un stop ni un objectif, donc rien n'est posé ; `enabled: "false"`
+ * n'est pas `false`, donc l'entrée reste active.
+ *
+ * Une chaîne garde ses guillemets dans le message : c'est souvent toute la différence.
+ */
+function invalidFieldValue(
+  value: unknown,
+  path: string,
+  expected: string,
+  allowed?: readonly string[],
+): StrategyValidationIssue {
+  const received =
+    typeof value === 'string'
+      ? JSON.stringify(value)
+      : asRecord(value)
+        ? Array.isArray(value)
+          ? 'a list'
+          : 'an object'
+        : String(value);
+
+  return {
+    path,
+    code: 'INVALID_FIELD_VALUE',
+    message: `Invalid value at ${path}: received ${received}, expected ${expected}.`,
+    ...(allowed ? { allowed } : {}),
+  };
+}
+
+/** Un interrupteur facultatif. `null` est refusé : rien ne dit s'il veut dire éteint ou « par défaut ». */
+function collectSwitchIssues(value: unknown, path: string): StrategyValidationIssue[] {
+  if (value === undefined || typeof value === 'boolean') return [];
+  return [invalidFieldValue(value, path, 'true or false, without quotes')];
 }
 
 /**
@@ -252,6 +315,19 @@ export function collectOperandStructureIssues(
     ];
   }
 
+  return [
+    // Un `subField` sur un indicateur à une seule ligne a déjà son code (`UNEXPECTED_SUBFIELD`).
+    ...collectUnknownFieldIssues(node, operandFieldsOf(node), path, ['subField']),
+    ...collectKnownOperandIssues(node, path, depth),
+  ];
+}
+
+/** Ce que portent les champs connus d'un opérande, ses opérandes imbriqués compris. */
+function collectKnownOperandIssues(
+  node: Record<string, unknown>,
+  path: string,
+  depth: number,
+): StrategyValidationIssue[] {
   switch (node.type) {
     case 'price': {
       const issues: StrategyValidationIssue[] = [];
@@ -523,6 +599,17 @@ export function collectRuleTreeIssues(
     return [{ path, code: 'MISSING_NODE', message: `Missing rule node at ${path}.` }];
   }
 
+  return [
+    ...collectUnknownFieldIssues(current, ruleNodeFieldsOf(current.type), path),
+    ...collectKnownRuleNodeIssues(current, path),
+  ];
+}
+
+/** Ce que portent les champs connus d'un nœud de règle, ses enfants compris. */
+function collectKnownRuleNodeIssues(
+  current: Record<string, unknown>,
+  path: string,
+): StrategyValidationIssue[] {
   switch (current.type) {
     case 'logical': {
       const issues: StrategyValidationIssue[] = [];
@@ -754,7 +841,9 @@ export function collectAnchorIssues(
     ];
   }
 
-  if (source === 'ENTRY' || source === 'MARKET') return [];
+  if (source === 'ENTRY' || source === 'MARKET') {
+    return collectUnknownFieldIssues(anchor, anchorFieldsOf(source), path);
+  }
 
   if (source !== 'EXPRESSION') {
     return [
@@ -771,10 +860,10 @@ export function collectAnchorIssues(
 
   // Exactement la validation d'un opérande de règle : une ancre ambiguë ferait
   // un prix faux comme une condition ambiguë fait un signal faux.
-  return collectOperandStructureIssues(
-    (anchor as ExpressionAnchor).expression,
-    `${path}.expression`,
-  );
+  return [
+    ...collectUnknownFieldIssues(anchor, anchorFieldsOf(source), path),
+    ...collectOperandStructureIssues((anchor as ExpressionAnchor).expression, `${path}.expression`),
+  ];
 }
 
 /**
@@ -801,7 +890,7 @@ export function collectDistanceIssues(
     ];
   }
 
-  const issues: StrategyValidationIssue[] = [];
+  const issues = collectUnknownFieldIssues(distance, PRICE_DISTANCE_FIELDS, path);
   const { unit, value } = distance as { unit?: unknown; value?: unknown };
 
   if (!(DISTANCE_UNITS as readonly string[]).includes(unit as string)) {
@@ -995,18 +1084,44 @@ export function collectExpressionIssues(
  * - un `trailingMode` **résiduel**, le booléen que `followMode` remplace. Rien
  *   ne l'écrivait au moment du remplacement (2026-09-24), donc aucune migration
  *   silencieuse n'est justifiable : une configuration qui en porte un vient
- *   d'ailleurs, et son intention doit être traduite à la main.
+ *   d'ailleurs, et son intention doit être traduite à la main ;
+ * - un `tpsl` autre que `sl` ou `tp`. Le bot range les protections par ces deux
+ *   mots exacts : une autre valeur n'entre dans aucun groupe, et la position
+ *   reste sans ce stop ;
+ * - une taille hors de ]0, 100]. Les **sommes**, elles, ne sont pas bornées
+ *   ici : deux stops à 100 % sous des conditions contraires sont légitimes.
  */
 function collectProtectiveEntryIssues(
-  entry: ProtectiveOrderEntry | undefined | null,
+  entry: Record<string, unknown>,
   path: string,
 ): StrategyValidationIssue[] {
-  if (!entry) return [];
+  const issues = [
+    ...collectUnknownFieldIssues(entry, PROTECTIVE_ENTRY_FIELDS, path, [
+      'trailingMode',
+      'atrMultiplier',
+    ]),
+    ...collectSwitchIssues(entry.enabled, `${path}.enabled`),
+    ...collectSwitchIssues(entry.boundedByEntry, `${path}.boundedByEntry`),
+  ];
 
-  const issues: StrategyValidationIssue[] = [];
+  if (!TPSL_TYPES.includes(entry.tpsl as TpslType)) {
+    issues.push(
+      invalidFieldValue(entry.tpsl, `${path}.tpsl`, '"sl" or "tp", in lower case', TPSL_TYPES),
+    );
+  }
+
+  if (!isValidSizePercent(entry.sizePercent)) {
+    issues.push(
+      invalidFieldValue(
+        entry.sizePercent,
+        `${path}.sizePercent`,
+        `a number above 0 and at most ${MAX_SIZE_PERCENT}, the share of the position it closes`,
+      ),
+    );
+  }
 
   const mode = entry.followMode;
-  if (mode !== undefined && !FOLLOW_MODES.includes(mode)) {
+  if (mode !== undefined && !FOLLOW_MODES.includes(mode as FollowMode)) {
     issues.push({
       path: `${path}.followMode`,
       code: 'UNKNOWN_FOLLOW_MODE',
@@ -1073,6 +1188,8 @@ const EXIT_BEHAVIORS = [
   'NEVER',
 ] as const satisfies readonly ExitBehavior[];
 
+const TPSL_TYPES = ['sl', 'tp'] as const satisfies readonly TpslType[];
+
 /**
  * Un comportement de sortie absent ou inconnu est refusé : y substituer le
  * défaut ferait sortir, ou retenir, une position autrement que demandé.
@@ -1096,6 +1213,9 @@ function collectExitBehaviorIssues(value: unknown, path: string): StrategyValida
  * L'ancre, la distance, la condition et les champs retirés d'une entrée,
  * latente ou protectrice. `condition` absente signifie « toujours applicable »
  * (voir `StrategyEngineService.evaluateCondition`) : ce n'est pas une anomalie.
+ *
+ * Toute autre valeur doit être une règle. `condition: false` était lu comme une
+ * absence, et posait donc toujours l'ordre qu'il semblait éteindre.
  */
 function collectOrderEntryIssues(entry: unknown, path: string): StrategyValidationIssue[] {
   const record = asRecord(entry);
@@ -1104,7 +1224,7 @@ function collectOrderEntryIssues(entry: unknown, path: string): StrategyValidati
     ...collectDistanceIssues(record?.distance as PriceDistance | undefined, `${path}.distance`),
     ...collectRetiredEntryFieldIssues(entry, path),
   ];
-  if (record?.condition) {
+  if (!isAbsent(record?.condition)) {
     issues.push(...collectRuleTreeIssues(record.condition as RawNode, `${path}.condition`));
   }
   return issues;
@@ -1122,13 +1242,14 @@ function collectOrderEntryIssues(entry: unknown, path: string): StrategyValidati
  *   ne peut rien ouvrir ».
  */
 function collectLatentEntryIssues(
-  entry: unknown,
+  record: Record<string, unknown>,
   side: StrategySideKey,
   path: string,
 ): StrategyValidationIssue[] {
-  const record = asRecord(entry);
-  if (!record) return [];
-  const issues: StrategyValidationIssue[] = [];
+  const issues = [
+    ...collectUnknownFieldIssues(record, LATENT_ENTRY_FIELDS, path, ['side', 'atrMultiplier']),
+    ...collectSwitchIssues(record.enabled, `${path}.enabled`),
+  ];
 
   if ('side' in record) {
     issues.push({
@@ -1184,13 +1305,12 @@ function collectLatentEntryIssues(
  * ============================================================================
  */
 const MAX_SIDE_LATENT_PERCENT = 100;
+const MAX_SIZE_PERCENT = 100;
 
-function isValidLatentSize(value: unknown): value is number {
+/** La part d'un ordre, latent (du capital alloué) ou protecteur (de la position). */
+function isValidSizePercent(value: unknown): value is number {
   return (
-    typeof value === 'number' &&
-    Number.isFinite(value) &&
-    value > 0 &&
-    value <= MAX_SIDE_LATENT_PERCENT
+    typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= MAX_SIZE_PERCENT
   );
 }
 
@@ -1202,14 +1322,16 @@ function collectLatentSizeIssues(
   let activeSum = 0;
 
   latent.forEach((entry, index) => {
-    const size = asRecord(entry)?.sizePercent;
-    if (!isValidLatentSize(size)) {
+    const record = asRecord(entry);
+    if (!record) return; // déjà refusé en bloc
+    const size = record.sizePercent;
+    if (!isValidSizePercent(size)) {
       issues.push({
         path: `${sidePath}.latent[${index}].sizePercent`,
         code: 'INVALID_LATENT_SIZE',
         message:
           `Latent entry at ${sidePath}.latent[${index}] has sizePercent ${String(size)}: ` +
-          `it must be a number above 0 and at most ${MAX_SIDE_LATENT_PERCENT}, ` +
+          `it must be a number above 0 and at most ${MAX_SIZE_PERCENT}, ` +
           `the share of the pair's allocated capital the order engages.`,
       });
       return;
@@ -1239,7 +1361,13 @@ function isActiveEntry(entry: unknown): boolean {
 /**
  * Valide l'intégralité d'une stratégie : sa forme, son comportement de sortie,
  * et pour chaque côté ses règles de signal, ses entrées latentes et ses
- * protections.
+ * protections. Un champ que rien ne lit est refusé à chaque étage
+ * (`UNKNOWN_FIELD`, voir `strategy-fields.ts`), comme une valeur qui serait lue
+ * de travers (`INVALID_FIELD_VALUE`).
+ *
+ * Elle ne doit **jamais lever**, quoi qu'on lui donne : le bot l'appelle paire
+ * par paire au début d'un passage, et une exception y arrêterait toutes les
+ * paires, protections comprises.
  *
  * `settings` n'est volontairement pas validé. Cette fonction est fail-closed —
  * une anomalie écarte la paire du trading (voir `rejectUntradablePairs` dans
@@ -1264,19 +1392,31 @@ function collectStrategyIssuesOf(
   path: string,
 ): StrategyValidationIssue[] {
   const raw = asRecord(strategy);
-  if (!raw) return collectLegacyShapeIssues(pair, null, path);
+  if (!raw) {
+    return [
+      ...(isAbsent(strategy) ? [] : [invalidFieldValue(strategy, path, 'an object')]),
+      ...collectLegacyShapeIssues(pair, null, path),
+    ];
+  }
 
   const legacy = collectLegacyShapeIssues(pair, raw, path);
   if (legacy.length > 0) return legacy;
 
-  const issues = collectExitBehaviorIssues(raw.exitBehavior, `${path}.exitBehavior`);
+  const issues = [
+    ...collectUnknownFieldIssues(raw, STRATEGY_FIELDS, path),
+    ...collectExitBehaviorIssues(raw.exitBehavior, `${path}.exitBehavior`),
+  ];
   const isRulesStrategy = raw.shortname === RULES_STRATEGY_SHORTNAME;
   let canAct = !isRulesStrategy; // une stratégie codée en dur décide par son code
 
   for (const side of STRATEGY_SIDE_KEYS) {
-    const half = asRecord(raw[side]);
-    if (!half) continue;
     const sidePath = `${path}.${side}`;
+    const half = asRecord(raw[side]);
+    if (!half) {
+      if (!isAbsent(raw[side])) issues.push(invalidFieldValue(raw[side], sidePath, 'an object'));
+      continue;
+    }
+    issues.push(...collectUnknownFieldIssues(half, STRATEGY_SIDE_FIELDS, sidePath));
 
     const signals = asRecord(half.signals);
     if (half.signals !== undefined) {
@@ -1298,9 +1438,10 @@ function collectStrategyIssuesOf(
         });
       } else {
         issues.push(
+          ...collectUnknownFieldIssues(signals, SIDE_SIGNALS_FIELDS, `${sidePath}.signals`),
           ...collectRuleTreeIssues(signals.entry as RawNode, `${sidePath}.signals.entry`),
         );
-        if (signals.exit) {
+        if (!isAbsent(signals.exit)) {
           issues.push(
             ...collectRuleTreeIssues(signals.exit as RawNode, `${sidePath}.signals.exit`),
           );
@@ -1309,24 +1450,33 @@ function collectStrategyIssuesOf(
       }
     }
 
-    if (Array.isArray(half.latent)) {
-      half.latent.forEach((entry, index) => {
-        const entryPath = `${sidePath}.latent[${index}]`;
-        issues.push(...collectOrderEntryIssues(entry, entryPath));
-        issues.push(...collectLatentEntryIssues(entry, side, entryPath));
+    const collectEntries = (
+      list: unknown,
+      listPath: string,
+      collect: (entry: Record<string, unknown>, path: string) => StrategyValidationIssue[],
+    ): void => {
+      if (isAbsent(list)) return;
+      if (!Array.isArray(list)) {
+        issues.push(invalidFieldValue(list, listPath, 'a list of entries'));
+        return;
+      }
+      list.forEach((value: unknown, index) => {
+        const entryPath = `${listPath}[${index}]`;
+        const entry = asRecord(value);
+        if (!entry) {
+          issues.push(invalidFieldValue(value, entryPath, 'an object'));
+          return;
+        }
+        issues.push(...collectOrderEntryIssues(entry, entryPath), ...collect(entry, entryPath));
         if (isActiveEntry(entry)) canAct = true;
       });
-      issues.push(...collectLatentSizeIssues(half.latent, sidePath));
-    }
+    };
 
-    if (Array.isArray(half.protective)) {
-      half.protective.forEach((entry, index) => {
-        const entryPath = `${sidePath}.protective[${index}]`;
-        issues.push(...collectOrderEntryIssues(entry, entryPath));
-        issues.push(...collectProtectiveEntryIssues(entry as ProtectiveOrderEntry, entryPath));
-        if (isActiveEntry(entry)) canAct = true;
-      });
-    }
+    collectEntries(half.latent, `${sidePath}.latent`, (entry, entryPath) =>
+      collectLatentEntryIssues(entry, side, entryPath),
+    );
+    if (Array.isArray(half.latent)) issues.push(...collectLatentSizeIssues(half.latent, sidePath));
+    collectEntries(half.protective, `${sidePath}.protective`, collectProtectiveEntryIssues);
   }
 
   if (!canAct) {

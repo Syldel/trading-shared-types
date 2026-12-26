@@ -283,6 +283,11 @@ export interface ProtectiveOrderEntry {
   anchor: PriceAnchor;
   condition?: RuleNode;
   distance: PriceDistance;
+  /**
+   * La part de la position que l'ordre ferme, dans ]0, 100]. La dernière entrée
+   * active de son type (`sl` ou `tp`) prend ce qui reste. La validation refuse
+   * une autre valeur (`INVALID_FIELD_VALUE`).
+   */
   sizePercent: number;
   /** Défaut : `FIXED`. Voir `FollowMode`. */
   followMode?: FollowMode;

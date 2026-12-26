@@ -45,7 +45,7 @@ export type IndicatorOperandIssueCode =
   | 'UNKNOWN_SUBFIELD'
   /** `subField` fourni à un indicateur mono-ligne. */
   | 'UNEXPECTED_SUBFIELD'
-  /** Paramètre présent mais d'un type que le registre ne déclare pas. */
+  /** Paramètre présent, mais d'un type ou hors des bornes que le registre déclare. */
   | 'INVALID_INDICATOR_PARAM';
 
 export interface IndicatorOperandIssue {
@@ -152,8 +152,8 @@ function validateSubField(name: IndicatorName, subField: unknown): IndicatorOper
 }
 
 /**
- * Type d'un paramètre présent dans l'opérande, confronté à celui que le
- * registre déclare.
+ * Type et bornes d'un paramètre présent dans l'opérande, confrontés à ce que
+ * le registre déclare.
  *
  * Motivation, mesurée et non théorique : un formulaire web renvoie une
  * **chaîne** même pour un champ numérique. Un opérande
@@ -165,13 +165,23 @@ function validateSubField(name: IndicatorName, subField: unknown): IndicatorOper
  * rien n'accusait. `computeStrategyRulesLookback` dérivait de son côté
  * `"200"` au lieu de `20`.
  *
+ * Une **période** est un nombre entier de bougies. Le calcul ne refuse pas les
+ * autres, il rend une valeur fausse. Mesuré le 2026-12-26 avec le moteur du
+ * bot, sur 220 bougies : `close > sma(2.5)` et `supertrend(2.5).direction = 1`
+ * sont vrais partout, comme `close > donchian(0).upper` (une borne à moins
+ * l'infini). La règle entrerait à chaque passage.
+ *
+ * ⚠️ Un multiplicateur (`stdDev`, `multiplier`) n'est pas borné : négatif, il
+ * échange les bandes de `bb` et de `keltner`, et rien ne le signale.
+ *
  * Ce que cette vérification **ne fait pas**, délibérément :
  *
  * - **un paramètre absent n'est pas une anomalie** : `resolveIndicatorParams`
  *   applique le défaut du registre, c'est le fonctionnement normal ;
- * - **un paramètre que ce build ne déclare pas est ignoré** : il vient
- *   probablement d'un bot plus récent, et l'itération porte sur les
- *   paramètres *déclarés*, jamais sur les clés reçues ;
+ * - **un champ que le registre ne déclare pas n'est pas jugé ici** :
+ *   l'itération porte sur les paramètres *déclarés*, jamais sur les clés
+ *   reçues. C'est `collectOperandStructureIssues` qui le refuse
+ *   (`UNKNOWN_FIELD`), avec un verdict laissé au serveur ;
  * - **l'appartenance d'une valeur de `select` à sa liste n'est pas vérifiée**.
  *   Ajouter une option est une évolution de catalogue légitime, qu'une copie
  *   compilée plus ancienne refuserait à tort. Seul le *genre* de la valeur est
@@ -180,7 +190,8 @@ function validateSubField(name: IndicatorName, subField: unknown): IndicatorOper
  * D'où un code **non listé** dans `CATALOG_DEPENDENT_ISSUE_CODES` : ce qui est
  * signalé ici est une valeur *malformée*, pas une valeur *non reconnue*. Aucune
  * version future du catalogue ne rendra valide une chaîne là où un nombre est
- * déclaré — un client peut donc bloquer dessus sans attendre le serveur.
+ * déclaré, ni une période de zéro bougie — un client peut donc bloquer dessus
+ * sans attendre le serveur.
  *
  * Le risque résiduel est assumé et nommé : si le catalogue changeait le type
  * déclaré d'un paramètre existant (`number` → `select`), un build antérieur
@@ -203,7 +214,7 @@ function validateParameters(
       message:
         `Parameter "${parameter.name}" of indicator "${name}" must be ` +
         `${expectedKindOf(parameter)} (received: ${describe(value)}). ` +
-        `A value of the wrong type is computed as-is, not converted.`,
+        `Such a value is computed as-is, not corrected.`,
     };
   }
 
@@ -213,7 +224,12 @@ function validateParameters(
 function isWellFormedParameter(parameter: IndicatorParameter, value: unknown): boolean {
   switch (parameter.type) {
     case 'number':
-      return typeof value === 'number' && Number.isFinite(value);
+      return (
+        typeof value === 'number' &&
+        Number.isFinite(value) &&
+        (parameter.min === undefined || value >= parameter.min) &&
+        (!parameter.integer || Number.isInteger(value))
+      );
 
     case 'string':
       return typeof value === 'string';
@@ -232,7 +248,10 @@ function isWellFormedParameter(parameter: IndicatorParameter, value: unknown): b
 function expectedKindOf(parameter: IndicatorParameter): string {
   switch (parameter.type) {
     case 'number':
-      return 'a finite number';
+      return (
+        (parameter.integer ? 'a whole number' : 'a finite number') +
+        (parameter.min === undefined ? '' : `, at least ${parameter.min}`)
+      );
     case 'string':
       return 'a string';
     case 'select':
