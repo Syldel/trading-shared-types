@@ -144,7 +144,8 @@ export interface SimulatedPosition {
   entryRole: BacktestFillRole;
   /**
    * Part de l'allocation de la paire engagée, dans ]0, 1] : 1 pour une entrée sur signal (le bot
-   * engage tout le `ratio`), `sizePercent / 100` pour un latent.
+   * engage tout le `ratio`), `sizePercent / 100` pour un latent, ou moins quand les latents
+   * servis avant lui ne laissaient pas toute sa part (`LatentOrderEntry.sizePercent`).
    */
   size: number;
   /**

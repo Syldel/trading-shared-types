@@ -226,9 +226,15 @@ export interface LatentOrderEntry {
   distance: PriceDistance;
   /**
    * La part du capital alloué à la paire que l'ordre engage, dans ]0, 100]. Les
-   * latents **actifs** d'un côté ne dépassent pas 100 % ensemble : une bougie
-   * qui les traverse tous les remplit tous. La validation refuse le reste
-   * (`INVALID_LATENT_SIZE`, `LATENT_SIZE_OVER_ALLOCATION`).
+   * latents au carnet d'un côté ne dépassent pas 100 % ensemble : une bougie qui
+   * les traverse tous les remplit tous. À chaque passage, le bot sert ceux dont
+   * la condition est vraie dans l'ordre de la liste : le dernier servi prend ce
+   * qui reste, et les suivants attendent.
+   *
+   * La validation refuse une taille hors de ces bornes (`INVALID_LATENT_SIZE`) et
+   * des latents actifs **sans condition** qui dépassent 100 % ensemble
+   * (`LATENT_SIZE_OVER_ALLOCATION`). Ceux qui ont une condition ne comptent pas
+   * depuis 0.61.0 : rien ne dit qu'ils seront posés en même temps.
    */
   sizePercent: number;
 }

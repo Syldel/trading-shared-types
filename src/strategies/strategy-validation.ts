@@ -1286,18 +1286,27 @@ function collectLatentEntryIssues(
  * les traverse tous les remplit tous, avant que la règle « en position »
  * n'annule le reste (`nest-trading-bot/docs/known-gaps.md`, « Deux latents d'un
  * même côté s'annulaient l'un l'autre »). Le pire cas d'un côté est donc la
- * **somme** de ses latents actifs. Décidé le 2026-11-27 : elle ne dépasse pas
- * l'allocation, soit 100 %. Avant, rien ne bornait une taille, même seule : un
- * latent à 250 % posait deux fois et demie l'allocation.
+ * **somme** de ce qui est au carnet. Décidé le 2026-11-27 : elle ne dépasse pas
+ * l'allocation, soit 100 %.
+ *
+ * Ce qui est au carnet ne se sait qu'au passage, dès qu'une condition s'en mêle :
+ * deux latents de 100 % aux conditions contraires n'y sont jamais ensemble. La
+ * validation ne refuse donc que ce qui est **toujours** de trop, les latents
+ * sans condition (décidé le 2026-12-30 ; avant, tous comptaient).
+ *
+ * ⚠️ Le reste est à la charge de qui pose les ordres : à chaque passage, servir
+ * les latents dont la condition est vraie dans l'ordre de la liste, sans dépasser
+ * 100 % en tout. Un bot qui prend cette version **sans** cette borne peut engager
+ * plusieurs fois l'allocation sur une seule bougie.
  *
  * Deux refus :
  *
  * - `INVALID_LATENT_SIZE` — une taille absente, non finie, nulle, négative ou
  *   au-delà de 100. Le bot lisait une taille absente comme 100 % : un défaut
  *   qui engage tout le capital ne se suppose pas ;
- * - `LATENT_SIZE_OVER_ALLOCATION` — les latents **actifs** d'un côté dépassent
- *   100 % ensemble. Un latent éteint n'est pas posé : il ne compte pas, comme
- *   une protection éteinte dans la somme que l'app contrôle.
+ * - `LATENT_SIZE_OVER_ALLOCATION` — les latents actifs et **sans condition** d'un
+ *   côté dépassent 100 % ensemble. Un latent éteint n'est pas posé : il ne compte
+ *   pas, comme une protection éteinte dans la somme que l'app contrôle.
  *
  * Les deux côtés se bornent séparément : un long et un short ne s'additionnent
  * pas, le premier rempli fait annuler l'autre au passage suivant, et le second
@@ -1319,7 +1328,7 @@ function collectLatentSizeIssues(
   sidePath: string,
 ): StrategyValidationIssue[] {
   const issues: StrategyValidationIssue[] = [];
-  let activeSum = 0;
+  let alwaysPlaced = 0;
 
   latent.forEach((entry, index) => {
     const record = asRecord(entry);
@@ -1336,17 +1345,18 @@ function collectLatentSizeIssues(
       });
       return;
     }
-    if (isActiveEntry(entry)) activeSum += size;
+    if (isActiveEntry(entry) && isAbsent(record.condition)) alwaysPlaced += size;
   });
 
-  if (activeSum > MAX_SIDE_LATENT_PERCENT) {
+  if (alwaysPlaced > MAX_SIDE_LATENT_PERCENT) {
     issues.push({
       path: `${sidePath}.latent`,
       code: 'LATENT_SIZE_OVER_ALLOCATION',
       message:
-        `The active latent entries at ${sidePath}.latent engage ${Math.round(activeSum * 100) / 100} % ` +
-        `of the pair's allocated capital together: at most ${MAX_SIDE_LATENT_PERCENT} %. ` +
-        `A candle that crosses them all fills them all before the next pass can cancel the rest.`,
+        `The active latent entries without a condition at ${sidePath}.latent engage ` +
+        `${Math.round(alwaysPlaced * 100) / 100} % of the pair's allocated capital together: ` +
+        `at most ${MAX_SIDE_LATENT_PERCENT} %. They would always rest on the book together, ` +
+        `and a candle that crosses them all fills them all. An entry with a condition is not counted.`,
     });
   }
 

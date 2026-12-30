@@ -1401,7 +1401,7 @@ describe('collectPairIssues', () => {
         ).toEqual([]);
       });
 
-      it('refuses the latents of one side that engage more than the allocation together', () => {
+      it('refuses the latents of one side that always engage more than the allocation together', () => {
         const issues = collectPairIssues(
           pairWith(rulesStrategy({ short: { latent: [latentOf(60), latentOf(50)] } })),
         );
@@ -1409,6 +1409,46 @@ describe('collectPairIssues', () => {
         expect(issues.map((issue) => issue.code)).toEqual(['LATENT_SIZE_OVER_ALLOCATION']);
         expect(issues[0]!.path).toBe('BTC.strategy.short.latent');
         expect(issues[0]!.message).toContain('110 %');
+      });
+
+      // Le bot sert ceux dont la condition est vraie dans l'ordre de la liste, sans dépasser l'allocation.
+      describe('when a condition decides when they are placed', () => {
+        const closeIs = (operator: 'GT' | 'LT') => ({
+          condition: { ...ENTRY_RULE, operator, right: { type: 'number', value: 100 } },
+        });
+        const ABOVE = closeIs('GT');
+        const BELOW = closeIs('LT');
+        const sideOf = (...latent: unknown[]) =>
+          collectPairIssues(pairWith(rulesStrategy({ long: { latent } })));
+
+        it('accepts two latents of one side that each take the whole allocation', () => {
+          expect(sideOf(latentOf(100, ABOVE), latentOf(100, BELOW))).toEqual([]);
+        });
+
+        it('accepts a conditional latent next to one that already takes the whole allocation', () => {
+          expect(sideOf(latentOf(100, ABOVE), latentOf(100))).toEqual([]);
+        });
+
+        // Eux sont toujours au carnet ensemble : la règle d'avant leur reste, et eux seuls sont comptés.
+        it('still refuses the ones without a condition, and counts only them', () => {
+          const issues = sideOf(latentOf(60), latentOf(100, ABOVE), latentOf(50));
+
+          expect(issues.map((issue) => issue.code)).toEqual(['LATENT_SIZE_OVER_ALLOCATION']);
+          expect(issues[0]!.message).toContain('110 %');
+        });
+
+        // Le moteur lit `null` comme une absence : ce latent est toujours posé.
+        it('counts a latent whose condition is null as one without a condition', () => {
+          expect(
+            sideOf(latentOf(60, { condition: null }), latentOf(50)).map((issue) => issue.code),
+          ).toEqual(['LATENT_SIZE_OVER_ALLOCATION']);
+        });
+
+        it('still bounds each of them to the allocation', () => {
+          expect(sideOf(latentOf(150, ABOVE)).map((issue) => issue.code)).toEqual([
+            'INVALID_LATENT_SIZE',
+          ]);
+        });
       });
 
       // Le bot ne pose pas un latent éteint : il n'engage rien.
