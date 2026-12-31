@@ -150,6 +150,9 @@ function buildReport(input: {
   positions?: readonly SimulatedPosition[];
   candles: readonly AnalysisCandle[];
   from: number;
+  /** Sauf précision, la fenêtre mesurée est celle qui était demandée. */
+  requestedFrom?: number;
+  warmupCandles?: number;
   taker?: number;
   maker?: number;
   blockedExits?: number;
@@ -159,6 +162,8 @@ function buildReport(input: {
     positions: input.positions ?? positionsOf(input.events ?? []),
     candles: input.candles,
     from: input.from,
+    requestedFrom: input.requestedFrom ?? input.from,
+    warmupCandles: input.warmupCandles ?? 0,
     fees: { maker: input.maker ?? 0, taker: input.taker ?? 0 },
     simulation: { blockedExits: input.blockedExits ?? 0 },
     ...(input.anomalies ? { anomalies: input.anomalies } : {}),
@@ -326,19 +331,95 @@ describe('buildBacktestReport — reporting window', () => {
     expect(report.equity.map((p) => p.time)).toEqual([2 * H, 3 * H]);
   });
 
-  it('has no end and no curve when the window holds no candle', () => {
+  // Une date demandée entre deux ouvertures : aucune bougie ne s'y ouvre, donc rien n'y est mesuré.
+  it('starts at the first candle it measures, not at the date it was asked for', () => {
+    const report = buildReport({ events: [], candles: candles(1, 2, 3), from: 1.5 * H });
+
+    expect(report.from).toBe(2 * H);
+    expect(report.lateStart).toBeNull();
+  });
+
+  it('has no start, no end and no curve when the window holds no candle', () => {
     const report = buildReport({
       events: [],
       candles: candles(1, 2),
       from: 10 * H,
     });
 
+    expect(report.from).toBeNull();
     expect(report.to).toBeNull();
     expect(report.equity).toEqual([]);
   });
 
   it('refuses a window start that is not a timestamp', () => {
     expect(() => buildReport({ events: [], candles: [], from: Number.NaN })).toThrow(/from/);
+  });
+});
+
+/**
+ * Hyperliquid ne garde que les 5 000 dernières bougies d'un intervalle, et un marché récent en a moins
+ * encore. Mesuré le 2026-12-31 sur 3 mois en 15 minutes : le rapport annonçait le 2 octobre, ses bougies
+ * commençaient le 9 novembre, et l'achat-conservation y valait −3,67 % contre −12,57 % sur la vraie période.
+ */
+describe('buildBacktestReport — a series that starts too late', () => {
+  // Demandé dès la 1re heure ; la série commence à la 5e, et les règles ont besoin de 2 bougies.
+  const late = {
+    candles: [bar(5, 100), bar(6, 200), bar(7, 100), bar(8, 110)],
+    from: 7 * H,
+    requestedFrom: H,
+    warmupCandles: 2,
+  };
+
+  it('says what was asked for, where the candles start, and what the rules need first', () => {
+    const report = buildReport(late);
+
+    expect(report.from).toBe(7 * H);
+    expect(report.to).toBe(8 * H);
+    expect(report.lateStart).toEqual({
+      requestedFrom: H,
+      firstCandle: 5 * H,
+      warmupCandles: 2,
+    });
+  });
+
+  // Sans quoi la référence courrait seule pendant l'amorçage, où aucune règle ne peut entrer.
+  it('measures buy and hold over the same candles as the strategy', () => {
+    const report = buildReport(late);
+
+    expect(report.hold?.returnPercent).toBeCloseTo(10, 12);
+    expect(report.equity).toHaveLength(2);
+  });
+
+  // Un marché listé depuis peu : la fenêtre mesurable commencerait après la dernière bougie.
+  it('still says why when there are not enough candles to measure anything', () => {
+    const report = buildReport({ ...late, from: 205 * H, warmupCandles: 200 });
+
+    expect(report.from).toBeNull();
+    expect(report.hold).toBeNull();
+    expect(report.lateStart).toEqual({
+      requestedFrom: H,
+      firstCandle: 5 * H,
+      warmupCandles: 200,
+    });
+  });
+
+  it('names no first candle when the series is empty', () => {
+    const report = buildReport({ ...late, candles: [] });
+
+    expect(report.lateStart?.firstCandle).toBeNull();
+  });
+
+  // Mesurer plus tôt que demandé compterait des trades que l'écran ne montre pas.
+  it('refuses a measure that starts before the window asked for', () => {
+    expect(() => buildReport({ ...late, from: H, requestedFrom: 2 * H })).toThrow(/requestedFrom/);
+  });
+
+  it.each([Number.NaN, Number.POSITIVE_INFINITY])('refuses %s as the date asked for', (value) => {
+    expect(() => buildReport({ ...late, requestedFrom: value })).toThrow(/requestedFrom/);
+  });
+
+  it.each([-1, 1.5, Number.NaN])('refuses %s as a number of warm-up candles', (value) => {
+    expect(() => buildReport({ ...late, warmupCandles: value })).toThrow(/warmupCandles/);
   });
 });
 
@@ -1531,6 +1612,8 @@ describe('buildBacktestReport — fees', () => {
     positions: positionsOf([enter('LONG', 1, 100), exit('LONG', 2, 110)]),
     candles: candles(100, 110),
     from: H,
+    requestedFrom: H,
+    warmupCandles: 0,
     fees,
     simulation: { blockedExits: 0 },
   });

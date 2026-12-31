@@ -177,11 +177,20 @@ export interface BacktestReportInput {
   /** Les bougies de calcul, amorçage compris. Seules celles dès `from` entrent dans le rapport. */
   candles: readonly AnalysisCandle[];
   /**
-   * Début (ms, inclus) de la fenêtre rapportée — celle que l'utilisateur voit.
+   * Début (ms, inclus) de la fenêtre **mesurée** : `requestedFrom`, ou plus tard quand la série ne remonte
+   * pas assez loin (voir `BacktestLateStart`). La simulation reçoit la même date.
+   *
    * Un trade compte s'il est **ouvert** dans la fenêtre ; une position ouverte
    * avant et encore ouverte à `from` est signalée à part (`carriedIn`).
    */
   from: number;
+  /** Début (ms) de la fenêtre **demandée**, celle que l'écran affiche. */
+  requestedFrom: number;
+  /**
+   * Les bougies dont les règles ont besoin avant de pouvoir être évaluées. Le rapport ne calcule rien
+   * avec : il le redit quand il commence trop tard.
+   */
+  warmupCandles: number;
   simulation: BacktestSimulationNotes;
   /**
    * Ce que la simulation a rencontré d'anormal (`PROTECTION_UNAVAILABLE`, `LATENT_REFUSED`,
@@ -538,10 +547,35 @@ export interface BacktestAnomaly {
   message: string;
 }
 
+/**
+ * Pourquoi la mesure commence plus tard que demandé : la série ne remonte pas jusqu'à la date voulue,
+ * amorçage compris. Hyperliquid ne garde que les 5 000 dernières bougies d'un intervalle, et un marché
+ * récent en a moins encore : la cause n'est pas dite ici, seulement les faits.
+ *
+ * Le début **avance** à `firstCandle` plus l'amorçage, comme chez Freqtrade (`adjust_start_if_necessary`,
+ * `freqtrade/configuration/timerange.py`, lu en brut le 2026-12-31) : partir de la première bougie ferait
+ * courir l'achat-conservation seul, le temps que les règles aient de quoi s'évaluer.
+ */
+export interface BacktestLateStart {
+  requestedFrom: number;
+  /** Ouverture de la première bougie de la série ; `null` si elle est vide. */
+  firstCandle: number | null;
+  warmupCandles: number;
+}
+
 export interface BacktestReport {
-  from: number;
+  /**
+   * Ouverture de la première bougie **mesurée** ; `null` si la fenêtre est vide.
+   *
+   * Lu sur les bougies depuis 0.62.0, comme `to`. Jusque-là le rapport répétait la date demandée, même
+   * sans bougie pour la couvrir : mesuré le 2026-12-31 sur 3 mois en 15 minutes, il annonçait le 2 octobre
+   * pour des bougies qui commençaient le 9 novembre.
+   */
+  from: number | null;
   /** Temps d'ouverture de la dernière bougie de la fenêtre ; `null` si la fenêtre est vide. */
   to: number | null;
+  /** `null` quand la mesure couvre la fenêtre demandée. */
+  lateStart: BacktestLateStart | null;
   /**
    * Les paliers appliqués, **renvoyés tels qu'ils ont été reçus**.
    *
@@ -741,11 +775,22 @@ export function buildBacktestReport({
   positions,
   candles,
   from,
+  requestedFrom,
+  warmupCandles,
   simulation,
   anomalies: reported = [],
 }: BacktestReportInput): BacktestReport {
   if (!Number.isFinite(from)) {
     throw new Error(`buildBacktestReport: "from" must be a finite timestamp, got ${from}.`);
+  }
+  // Mesurer plus tôt que demandé compterait des trades que l'écran ne montre pas.
+  if (!Number.isFinite(requestedFrom) || requestedFrom > from) {
+    throw new Error(
+      `buildBacktestReport: "requestedFrom" must be a finite timestamp, at most "from" (${from}), got ${requestedFrom}.`,
+    );
+  }
+  if (!Number.isInteger(warmupCandles) || warmupCandles < 0) {
+    throw new Error(`buildBacktestReport: "warmupCandles" must be a count, got ${warmupCandles}.`);
   }
   /**
    * Un frais négatif gonflerait chaque rendement sans que rien ne le dise.
@@ -890,8 +935,12 @@ export function buildBacktestReport({
   };
 
   return {
-    from,
+    from: windowCandles[0]?.time ?? null,
     to: lastCandle?.time ?? null,
+    lateStart:
+      from > requestedFrom
+        ? { requestedFrom, firstCandle: orderedCandles[0]?.time ?? null, warmupCandles }
+        : null,
     fees: { maker: fees.maker, taker: fees.taker },
     simulation: { blockedExits: simulation.blockedExits },
     long: statsFor('LONG'),
